@@ -108,11 +108,17 @@ To verify the PBS service works, create [a TOML configuration](./configuration.m
 
 As a quick example, we'll use this configuration that connects to the Flashbots relay on the Hoodi network:
 
+(unreleased, from v0.12.0-rc2) The PBS service needs a delegate key in `[pbs.delegate_key]` to start. Create it as [step 1 of the ePBS page](./epbs.md#create-delegate-key) describes, and set `pubkey` to its public key.
+
 ```toml
 chain = "Hoodi"
 
 [pbs]
 port = 18550
+
+[pbs.delegate_key]
+pubkey = "0x8b5602ce59fb113eec6a6d917909b45e10560e69a4caa384d9006ab4fa1616c4883f89b4c731fcc932fac1b3b8bf82d6"
+loader = { keys_path = "/etc/commit-boost/delegate/keys", secrets_path = "/etc/commit-boost/delegate/password.txt", format = "lodestar" }
 
 [[relays]]
 url = "https://0xafa4c6985aa049fb79dd37010438cfebeb0f2bd42b115b89dd678dab0670c1de38da0c4e9138c9290a398ecd9a0b3110@boost-relay-hoodi.flashbots.net"
