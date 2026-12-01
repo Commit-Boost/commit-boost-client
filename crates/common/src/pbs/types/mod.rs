@@ -5,6 +5,7 @@ use lh_types::{BlindedPayload, ExecPayload, MainnetEthSpec, Slot};
 use serde::{Deserialize, Serialize};
 use ssz_derive::{Decode, Encode};
 use ssz_types::VariableList;
+use tree_hash_derive::TreeHash;
 
 use crate::types::{BlsPublicKey, BlsSignature};
 
@@ -138,7 +139,7 @@ impl GetPayloadInfo for SignedBlindedBeaconBlock {
 pub type MaxBuilderAuthData = typenum::U4096;
 
 // `BuilderRequestAuth` is used to authenticate requests to a builder.
-#[derive(Debug, Serialize, Deserialize, Encode, Decode, Clone)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Encode, Decode, TreeHash, Clone)]
 pub struct BuilderRequestAuth {
     /// Opaque authentication data agreed with the builder out of band; hex
     /// string on the JSON wire
@@ -147,7 +148,7 @@ pub struct BuilderRequestAuth {
     pub slot: Slot,
 }
 
-#[derive(Debug, Serialize, Deserialize, Encode, Decode, Clone)]
+#[derive(Debug, PartialEq, Serialize, Deserialize, Encode, Decode, Clone)]
 pub struct SignedBuilderRequestAuth {
     pub message: BuilderRequestAuth,
     pub signature: BlsSignature,

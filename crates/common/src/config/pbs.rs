@@ -15,8 +15,9 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
 };
 use docker_image::DockerImage;
-use eyre::{Context, Result, ensure};
+use eyre::{Context, Result, bail, ensure, eyre};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tracing::{info, warn};
 use url::Url;
 
 use super::{
@@ -31,9 +32,11 @@ use crate::{
         SignerConfig, TlsMode, load_env_var, load_file_from_env,
     },
     pbs::{
-        DEFAULT_PBS_PORT, DEFAULT_REGISTRY_REFRESH_SECONDS, DefaultTimeout, LATE_IN_SLOT_TIME_MS,
-        PROPOSER_DEADLINE_BUFFER_MS, REGISTER_VALIDATOR_RETRY_LIMIT, RelayClient, RelayEntry,
+        DEFAULT_PBS_PORT, DEFAULT_REGISTRY_REFRESH_SECONDS, DefaultTimeout, DelegateKey,
+        LATE_IN_SLOT_TIME_MS, PROPOSER_DEADLINE_BUFFER_MS, REGISTER_VALIDATOR_RETRY_LIMIT,
+        RelayClient, RelayEntry,
     },
+    signer::{BlsSigner, SignerLoader},
     types::{BlsPublicKey, Chain, Jwt, ModuleId},
     utils::{
         WEI_PER_ETH, as_eth_str, default_bool, default_host, default_u16, default_u32, default_u64,
@@ -210,10 +213,9 @@ pub struct PbsConfig {
     /// asks the builder for `deadline - this`.
     #[serde(default = "default_u64::<PROPOSER_DEADLINE_BUFFER_MS>")]
     pub proposer_deadline_buffer_ms: u64,
-    /// ePBS only: whether to dial a builder the auth data names when no relay
-    /// entry matches it
-    #[serde(default = "default_bool::<true>")]
-    pub dial_unconfigured_builders: bool,
+    /// ePBS only: the key that signs the per-relay request auths. The
+    /// validator client's `auth_data` for Commit-Boost is its pubkey.
+    pub delegate_key: Option<DelegateKeyConfig>,
     /// Enable extra validation of get_header responses
     #[serde(default = "default_bool::<false>")]
     pub extra_validation_enabled: bool,
@@ -253,6 +255,8 @@ impl PbsConfig {
             "timeout_register_validator_ms must be greater than 0"
         );
         ensure!(self.late_in_slot_time_ms > 0, "late_in_slot_time_ms must be greater than 0");
+        let Some(delegate_key) = &self.delegate_key else { bail!(NO_DELEGATE_KEY) };
+        delegate_key.pubkey_and_loader()?;
 
         // 0 leaves the bid no time to get back to the beacon node, and a slot or
         // more leaves the builder none, as the proposer's deadline is clamped to a slot
@@ -302,6 +306,28 @@ impl PbsConfig {
         );
 
         Ok(())
+    }
+}
+
+/// `[pbs.delegate_key]`: the delegate key's pubkey, and a loader that reads
+/// it as the signer module does
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateKeyConfig {
+    /// Both optional only to name the section in the error when one is missing
+    pub pubkey: Option<BlsPublicKey>,
+    pub loader: Option<SignerLoader>,
+}
+
+impl DelegateKeyConfig {
+    pub fn pubkey_and_loader(&self) -> Result<(&BlsPublicKey, &SignerLoader)> {
+        let Some(pubkey) = &self.pubkey else {
+            bail!("[pbs.delegate_key] has no pubkey: set it to the delegate key's public key")
+        };
+        let Some(loader) = &self.loader else {
+            bail!("[pbs.delegate_key] has no loader: set it to read the delegate key's keystore")
+        };
+        Ok((pubkey, loader))
     }
 }
 
@@ -355,6 +381,52 @@ pub struct PbsModuleConfig {
     pub registry_muxes: Option<HashMap<MuxKeysLoader, RuntimeMuxConfig>>,
     /// Lookup of pubkey to mux config
     pub mux_lookup: Option<HashMap<BlsPublicKey, RuntimeMuxConfig>>,
+    /// ePBS: signs the per-relay request auths
+    pub delegate_key: DelegateKey,
+}
+
+const NO_DELEGATE_KEY: &str =
+    "delegate key not found: set [pbs.delegate_key] to its pubkey and a loader";
+
+async fn load_delegate(pbs_config: &PbsConfig) -> Result<DelegateKey> {
+    let Some(config) = &pbs_config.delegate_key else { bail!(NO_DELEGATE_KEY) };
+    let (pubkey, loader) = config.pubkey_and_loader()?;
+    let (pubkey, loader) = (pubkey.clone(), loader.clone());
+    // Decrypting keystores is slow
+    let key = tokio::task::spawn_blocking(move || load_delegate_key(loader, pubkey)).await??;
+    info!(pubkey = %key.pubkey(), "loaded the ePBS delegate key, the validator client's auth_data for Commit-Boost");
+    Ok(key)
+}
+
+/// The key `loader` loads whose pubkey is `pubkey`; the others are dropped
+fn load_delegate_key(loader: SignerLoader, pubkey: BlsPublicKey) -> Result<DelegateKey> {
+    let paths = match &loader {
+        SignerLoader::File { key_path } => key_path.display().to_string(),
+        SignerLoader::ValidatorsDir { keys_path, secrets_path, .. } => {
+            format!("{} and {}", keys_path.display(), secrets_path.display())
+        }
+    };
+    // The loader's own errors can omit the path, such as a bare permission denied
+    let signers = loader.load_from_paths().wrap_err_with(|| {
+        format!(
+            "[pbs.delegate_key] loader can't read {paths}: the user Commit-Boost runs as, 10001 \
+             in its image, must be able to read them"
+        )
+    })?;
+    let loaded = signers.len();
+    let BlsSigner::Local(secret) =
+        signers.into_iter().find(|signer| signer.pubkey() == pubkey).ok_or_else(|| {
+            eyre!("[pbs.delegate_key] pubkey {pubkey} is not among the {loaded} keys its loader loaded")
+        })?;
+    if loaded > 1 {
+        warn!(
+            loaded,
+            %pubkey,
+            "the delegate key's loader loaded more than one key: its directory should hold only \
+             the delegate key"
+        );
+    }
+    Ok(DelegateKey::new(secret))
 }
 
 fn default_pbs() -> String {
@@ -418,6 +490,8 @@ pub async fn load_pbs_config(config_path: Option<PathBuf>) -> Result<(PbsModuleC
 
     let all_relays = all_relays.into_values().collect();
 
+    let delegate_key = load_delegate(&config.pbs.pbs_config).await?;
+
     Ok((
         PbsModuleConfig {
             chain: config.chain,
@@ -428,6 +502,7 @@ pub async fn load_pbs_config(config_path: Option<PathBuf>) -> Result<(PbsModuleC
             signer_client: None,
             registry_muxes,
             mux_lookup,
+            delegate_key,
         },
         config_path,
     ))
@@ -528,6 +603,8 @@ pub async fn load_pbs_custom_config<T: DeserializeOwned>() -> Result<(PbsModuleC
         None
     };
 
+    let delegate_key = load_delegate(&cb_config.pbs.static_config.pbs_config).await?;
+
     Ok((
         PbsModuleConfig {
             chain: cb_config.chain,
@@ -538,6 +615,7 @@ pub async fn load_pbs_custom_config<T: DeserializeOwned>() -> Result<(PbsModuleC
             signer_client,
             registry_muxes,
             mux_lookup,
+            delegate_key,
         },
         cb_config.pbs.extra,
     ))
@@ -555,16 +633,194 @@ fn default_public_ssv_api_url() -> Url {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::{io::Write, time::Duration};
 
     use super::*;
-    use crate::config::test_env::{RELAY_URL, with_env};
+    use crate::{
+        config::{
+            SIGNER_DIR_KEYS_ENV, SIGNER_DIR_SECRETS_ENV, SIGNER_KEYS_ENV,
+            test_env::{RELAY_URL, with_env},
+        },
+        signer::ValidatorKeysFormat,
+        types::BlsSecretKey,
+    };
 
-    fn config_with_buffer(buffer: u64) -> String {
+    const DELEGATE_KEY: &str = "[pbs.delegate_key]\n\
+         pubkey = \"0xb3a22e4a673ac7a153ab5b3c17a4dbef55f7e47210b20c0cbb0e66df5b36bb49ef808577610b034172e955d2312a61b9\"\n";
+    const LOADER: &str = "loader = { key_path = \"/delegate.json\" }\n";
+
+    fn config_with(buffer: u64, delegate_key: &str) -> String {
         format!(
             "chain = \"Holesky\"\n[pbs]\nproposer_deadline_buffer_ms = {buffer}\n\
-             [[relays]]\nurl = \"{RELAY_URL}\"\n"
+             {delegate_key}[[relays]]\nurl = \"{RELAY_URL}\"\n"
         )
+    }
+
+    fn config_with_buffer(buffer: u64) -> String {
+        config_with(buffer, &format!("{DELEGATE_KEY}{LOADER}"))
+    }
+
+    /// The section, its pubkey and its loader
+    #[tokio::test]
+    async fn test_delegate_key_source() {
+        for (delegate_key, expected) in [
+            (String::new(), Some("delegate key not found: set [pbs.delegate_key]")),
+            (format!("[pbs.delegate_key]\n{LOADER}"), Some("[pbs.delegate_key] has no pubkey")),
+            (DELEGATE_KEY.to_string(), Some("[pbs.delegate_key] has no loader")),
+            (format!("{DELEGATE_KEY}{LOADER}"), None),
+        ] {
+            let config: CommitBoostConfig =
+                toml::from_str(&config_with(20, &delegate_key)).unwrap();
+            let res = config.validate().await;
+            match expected {
+                Some(expected) => {
+                    let err = res.expect_err(&delegate_key);
+                    assert!(err.to_string().contains(expected), "{delegate_key}: {err}");
+                }
+                None => res.unwrap(),
+            }
+        }
+    }
+
+    /// A `[pbs]` key written after the section, which TOML reads into it, is
+    /// refused at load, naming the section's fields
+    #[test]
+    fn test_delegate_key_refuses_unknown_fields() {
+        let delegate_key = format!("{DELEGATE_KEY}{LOADER}timeout_get_header_ms = 500\n");
+        let Err(err) = toml::from_str::<CommitBoostConfig>(&config_with(20, &delegate_key)) else {
+            panic!("loaded {delegate_key}")
+        };
+        let expected = "unknown field `timeout_get_header_ms`, expected `pubkey` or `loader`";
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+
+    fn keystores(dir: &str) -> PathBuf {
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/data/keystores")).join(dir)
+    }
+
+    /// Each of the two keys the loader loads, picked by its pubkey
+    #[tokio::test]
+    async fn test_delegate_key_from_validators_dir() {
+        for entry in std::fs::read_dir(keystores("keys")).unwrap() {
+            let pubkey: BlsPublicKey =
+                entry.unwrap().file_name().to_str().unwrap().parse().unwrap();
+            let mut config: PbsConfig = toml::from_str("").unwrap();
+            config.delegate_key = Some(DelegateKeyConfig {
+                pubkey: Some(pubkey.clone()),
+                loader: Some(SignerLoader::ValidatorsDir {
+                    keys_path: keystores("keys"),
+                    secrets_path: keystores("secrets"),
+                    format: ValidatorKeysFormat::Lighthouse,
+                }),
+            });
+            let key = load_delegate(&config).await.unwrap();
+            assert_eq!(*key.pubkey(), pubkey);
+        }
+    }
+
+    /// The Signer service's loader environment variables don't reach it
+    #[test]
+    fn test_delegate_key_ignores_signer_env() {
+        let entry = std::fs::read_dir(keystores("keys")).unwrap().next().unwrap().unwrap();
+        let pubkey: BlsPublicKey = entry.file_name().to_str().unwrap().parse().unwrap();
+        let loader = SignerLoader::ValidatorsDir {
+            keys_path: keystores("keys"),
+            secrets_path: keystores("secrets"),
+            format: ValidatorKeysFormat::Lighthouse,
+        };
+        let nowhere = Some("/nonexistent");
+        with_env(&[(SIGNER_DIR_KEYS_ENV, nowhere), (SIGNER_DIR_SECRETS_ENV, nowhere)], || {
+            assert_eq!(*load_delegate_key(loader, pubkey.clone()).unwrap().pubkey(), pubkey);
+        });
+    }
+
+    /// Keystores decrypt off the runtime: a task on a one-thread runtime runs
+    /// while the loader's keys decrypt
+    #[tokio::test]
+    async fn test_delegate_key_decrypts_off_the_runtime() {
+        let entry = std::fs::read_dir(keystores("keys")).unwrap().next().unwrap().unwrap();
+        let pubkey: BlsPublicKey = entry.file_name().to_str().unwrap().parse().unwrap();
+        let mut config: PbsConfig = toml::from_str("").unwrap();
+        config.delegate_key = Some(DelegateKeyConfig {
+            pubkey: Some(pubkey),
+            loader: Some(SignerLoader::ValidatorsDir {
+                keys_path: keystores("keys"),
+                secrets_path: keystores("secrets"),
+                format: ValidatorKeysFormat::Lighthouse,
+            }),
+        });
+        let (loaded, ticked) = tokio::join!(
+            async {
+                load_delegate(&config).await.unwrap();
+                std::time::Instant::now()
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                std::time::Instant::now()
+            },
+        );
+        assert!(ticked < loaded, "the runtime was blocked while the keys decrypted");
+    }
+
+    /// The Signer service's loader takes its paths from the environment when
+    /// set; a missing keys file is an error naming it, not a panic
+    #[test]
+    fn test_signer_loader_env_overrides_the_paths() {
+        let nowhere = PathBuf::from("/nonexistent");
+        let dir = SignerLoader::ValidatorsDir {
+            keys_path: nowhere.clone(),
+            secrets_path: nowhere.clone(),
+            format: ValidatorKeysFormat::Lighthouse,
+        };
+        let file = SignerLoader::File { key_path: nowhere };
+        let Err(err) = file.clone().load_from_paths() else { panic!("loaded a missing file") };
+        assert!(format!("{err:#}").contains("/nonexistent"), "{err:#}");
+
+        let keys = keystores("keys");
+        let secrets = keystores("secrets");
+        let key_file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/data/keys.example.json");
+        let vars = [
+            (SIGNER_DIR_KEYS_ENV, keys.to_str()),
+            (SIGNER_DIR_SECRETS_ENV, secrets.to_str()),
+            (SIGNER_KEYS_ENV, Some(key_file)),
+        ];
+        with_env(&vars, || {
+            assert_eq!(dir.load_from_env().unwrap().len(), 2);
+            assert_eq!(file.load_from_env().unwrap().len(), 2);
+        });
+    }
+
+    #[tokio::test]
+    async fn test_delegate_key_not_loaded() {
+        let pubkey = BlsSecretKey::random().public_key();
+        let mut config: PbsConfig = toml::from_str("").unwrap();
+        config.delegate_key = Some(DelegateKeyConfig {
+            pubkey: Some(pubkey.clone()),
+            loader: Some(SignerLoader::File {
+                key_path: concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../tests/data/keys.example.json"
+                )
+                .into(),
+            }),
+        });
+        let err = load_delegate(&config).await.unwrap_err();
+        let expected =
+            format!("[pbs.delegate_key] pubkey {pubkey} is not among the 2 keys its loader loaded");
+        assert_eq!(err.to_string(), expected);
+
+        config.delegate_key.as_mut().unwrap().loader = Some(SignerLoader::ValidatorsDir {
+            keys_path: "/nonexistent/keys".into(),
+            secrets_path: "/nonexistent/password.txt".into(),
+            format: ValidatorKeysFormat::Lodestar,
+        });
+        let err = load_delegate(&config).await.unwrap_err();
+        assert!(
+            err.to_string().starts_with(
+                "[pbs.delegate_key] loader can't read /nonexistent/keys and /nonexistent/password.txt"
+            ),
+            "{err}"
+        );
     }
 
     #[tokio::test]

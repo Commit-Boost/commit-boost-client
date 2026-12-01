@@ -3,7 +3,8 @@ use tree_hash::TreeHash;
 use tree_hash_derive::TreeHash;
 
 use crate::{
-    constants::{COMMIT_BOOST_DOMAIN, GENESIS_VALIDATORS_ROOT},
+    constants::{COMMIT_BOOST_DOMAIN, DOMAIN_BUILDER_REQUEST_AUTH, GENESIS_VALIDATORS_ROOT},
+    pbs::{BuilderRequestAuth, SignedBuilderRequestAuth},
     signer::{EcdsaSignature, verify_bls_signature, verify_ecdsa_signature},
     types::{self, BlsPublicKey, BlsSecretKey, BlsSignature, Chain, SignatureRequestInfo},
 };
@@ -93,6 +94,37 @@ pub fn sign_builder_root(
         types::SigningData { object_root: object_root.tree_hash_root(), signing_domain };
     let signing_root = signing_data.tree_hash_root();
     sign_message(secret_key, signing_root)
+}
+
+fn builder_request_auth_signing_root(chain: Chain, message: &BuilderRequestAuth) -> B256 {
+    types::SigningData {
+        object_root: message.tree_hash_root(),
+        // The genesis fork version and a zero root, like the validator
+        // registrations it replaces
+        signing_domain: compute_domain(chain, &B32::from(DOMAIN_BUILDER_REQUEST_AUTH)),
+    }
+    .tree_hash_root()
+}
+
+pub fn sign_builder_request_auth(
+    chain: Chain,
+    secret_key: &BlsSecretKey,
+    message: BuilderRequestAuth,
+) -> SignedBuilderRequestAuth {
+    let signature = sign_message(secret_key, builder_request_auth_signing_root(chain, &message));
+    SignedBuilderRequestAuth { message, signature }
+}
+
+pub fn verify_builder_request_auth(
+    chain: Chain,
+    pubkey: &BlsPublicKey,
+    auth: &SignedBuilderRequestAuth,
+) -> bool {
+    verify_bls_signature(
+        pubkey,
+        builder_request_auth_signing_root(chain, &auth.message),
+        &auth.signature,
+    )
 }
 
 pub fn sign_commit_boost_root(

@@ -1,4 +1,5 @@
 use std::{
+    fs, io,
     net::{Ipv4Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     vec,
@@ -236,6 +237,59 @@ pub async fn handle_docker_init(config_path: PathBuf, output_dir: PathBuf) -> Re
     Ok(())
 }
 
+/// What a path mounted into cb_pbs must be
+#[derive(Clone, Copy)]
+enum Mount {
+    File,
+    FileOrDir,
+}
+
+/// A read-only bind of `path` at the same path inside the container
+fn mount_at_own_path(path: &Path, what: &str, mount: Mount) -> eyre::Result<Volumes> {
+    // The container reads the config's path as written, so the mount target
+    // must be that same path
+    eyre::ensure!(
+        path.is_absolute(),
+        "{what} must be an absolute path to be mounted into cb_pbs: {}",
+        path.display()
+    );
+    // Docker resolves a mount source through symlinks but cleans its target
+    // as text, so `..` would point the two at different files
+    eyre::ensure!(
+        !path.components().any(|part| part == Component::ParentDir),
+        "{what} must not contain `..`: {}",
+        path.display()
+    );
+    // Docker's short volume syntax is colon-separated
+    eyre::ensure!(
+        !path.to_string_lossy().contains(':'),
+        "{what} must not contain a colon: {}",
+        path.display()
+    );
+    // `exists` and `is_file` read a permission error as a missing path
+    let metadata = fs::metadata(path).map_err(|err| match err.kind() {
+        io::ErrorKind::PermissionDenied => eyre::eyre!(
+            "cannot see {} (permission denied): run `commit-boost init` as a user that can read it",
+            path.display()
+        ),
+        io::ErrorKind::NotFound => match mount {
+            Mount::File => {
+                eyre::eyre!("{what} does not exist or is not a regular file: {}", path.display())
+            }
+            Mount::FileOrDir => eyre::eyre!("{what} does not exist: {}", path.display()),
+        },
+        _ => eyre::eyre!("cannot see {what} {}: {err}", path.display()),
+    })?;
+    if let Mount::File = mount {
+        eyre::ensure!(
+            metadata.is_file(),
+            "{what} does not exist or is not a regular file: {}",
+            path.display()
+        );
+    }
+    Ok(Volumes::Simple(format!("{}:{}:ro", path.display(), path.display())))
+}
+
 // Creates a PBS service
 fn create_pbs_service(service_config: &mut ServiceCreationInfo) -> eyre::Result<Service> {
     let metrics_port = service_config.metrics_port;
@@ -269,33 +323,26 @@ fn create_pbs_service(service_config: &mut ServiceCreationInfo) -> eyre::Result<
         }
     }
 
-    // Relay header secret files, mounted read-only at their own path so the
-    // config's `{ file = ... }` resolves inside the container unchanged
-    for path in cb_config.relay_header_files() {
-        eyre::ensure!(
-            path.is_absolute(),
-            "Relay header file must be an absolute path to be mounted into cb_pbs: {}",
-            path.display()
-        );
-        // Docker resolves a mount source through symlinks but cleans its target
-        // as text, so `..` would point the two at different files
-        eyre::ensure!(
-            !path.components().any(|part| part == Component::ParentDir),
-            "Relay header file must not contain `..`: {}",
-            path.display()
-        );
-        // Docker's short volume syntax is colon-separated
-        eyre::ensure!(
-            !path.to_string_lossy().contains(':'),
-            "Relay header file must not contain a colon: {}",
-            path.display()
-        );
-        eyre::ensure!(
-            path.is_file(),
-            "Relay header file does not exist or is not a regular file: {}",
-            path.display()
-        );
-        volumes.push(Volumes::Simple(format!("{}:{}:ro", path.display(), path.display())));
+    // Relay header secret files and the delegate key's loader paths, mounted
+    // read-only at their own path so the config resolves inside the container
+    // unchanged
+    let mut mounted = cb_config.relay_header_files();
+    for path in &mounted {
+        volumes.push(mount_at_own_path(path, "Relay header file", Mount::File)?);
+    }
+    let delegate_key = cb_config.pbs.pbs_config.delegate_key.as_ref();
+    let delegate_paths = match delegate_key.and_then(|key| key.loader.as_ref()) {
+        Some(SignerLoader::File { key_path }) => vec![(key_path, "Delegate key_path", Mount::File)],
+        Some(SignerLoader::ValidatorsDir { keys_path, secrets_path, .. }) => vec![
+            (keys_path, "Delegate keys_path", Mount::FileOrDir),
+            (secrets_path, "Delegate secrets_path", Mount::FileOrDir),
+        ],
+        None => vec![],
+    };
+    for (path, what, mount) in delegate_paths {
+        if mounted.insert(path.as_path()) {
+            volumes.push(mount_at_own_path(path, what, mount)?);
+        }
     }
 
     for env in cb_config.relay_header_envs() {
@@ -1259,6 +1306,104 @@ mod tests {
             let err = create_pbs_service(&mut sc).unwrap_err();
             assert!(err.to_string().contains(expected), "{headers}: {err}");
         }
+        Ok(())
+    }
+
+    fn delegate_mounts(source: &str) -> eyre::Result<Vec<String>> {
+        let before = create_pbs_service(&mut minimal_service_config())?.volumes;
+        let mut sc = minimal_service_config();
+        sc.config_info.cb_config = toml::from_str(&format!(
+            r#"
+            chain = "Hoodi"
+            [pbs]
+            docker_image = "ghcr.io/commit-boost/commit-boost:latest"
+            [pbs.delegate_key]
+            pubkey = "0xa1cec75a3f0661e99299274182938151e8433c61a19222347ea1313d839229cb4ce4e3e5aa2bdeb71c8fcf1b084963c2"
+            {source}
+            "#
+        ))?;
+        let service = create_pbs_service(&mut sc)?;
+        Ok(service
+            .volumes
+            .into_iter()
+            .filter(|v| !before.contains(v))
+            .map(|v| match v {
+                Volumes::Simple(s) => s,
+                other => panic!("{other:?}"),
+            })
+            .collect())
+    }
+
+    /// A loader's file, or its keys and secrets paths, file or directory, are
+    /// mounted read-only at their own paths
+    #[test]
+    fn test_create_pbs_service_mounts_delegate_key() -> eyre::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let keys = tempfile::tempdir()?;
+        let password = tempfile::NamedTempFile::new()?;
+        let mount = |path: &Path| format!("{}:{}:ro", path.display(), path.display());
+
+        let source = format!(r#"loader = {{ key_path = "{}" }}"#, file.path().display());
+        assert_eq!(delegate_mounts(&source)?, [mount(file.path())]);
+
+        let source = format!(
+            r#"loader = {{ keys_path = "{}", secrets_path = "{}", format = "lodestar" }}"#,
+            keys.path().display(),
+            password.path().display()
+        );
+        assert_eq!(delegate_mounts(&source)?, [mount(keys.path()), mount(password.path())]);
+
+        // keys and secrets in one directory, mounted once
+        let source = format!(
+            r#"loader = {{ keys_path = "{0}", secrets_path = "{0}", format = "lodestar" }}"#,
+            keys.path().display()
+        );
+        assert_eq!(delegate_mounts(&source)?, [mount(keys.path())]);
+
+        // a symlink to the key file is followed, as Docker follows it
+        let link = keys.path().join("delegate.json");
+        std::os::unix::fs::symlink(file.path(), &link)?;
+        let source = format!(r#"loader = {{ key_path = "{}" }}"#, link.display());
+        assert_eq!(delegate_mounts(&source)?, [mount(&link)]);
+
+        for (source, expected) in [
+            (r#"loader = { key_path = "/tmp" }"#, "does not exist or is not a regular file"),
+            (
+                r#"loader = { keys_path = "/nonexistent/keys", secrets_path = "/tmp", format = "teku" }"#,
+                "Delegate keys_path does not exist",
+            ),
+        ] {
+            let err = delegate_mounts(source).unwrap_err();
+            assert!(err.to_string().contains(expected), "{source}: {err}");
+        }
+        Ok(())
+    }
+
+    /// A path behind a directory the user can't search is reported as unseen,
+    /// not as missing
+    #[test]
+    fn test_mount_at_own_path_reports_permission_denied() -> eyre::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked)?;
+        let key = locked.join("delegate.json");
+        std::fs::write(&key, "[]")?;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+        let visible = std::fs::metadata(&key).is_ok();
+        let res = mount_at_own_path(&key, "Delegate key_path", Mount::File);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))?;
+        // root searches any directory
+        if visible {
+            return Ok(());
+        }
+        let err = res.unwrap_err().to_string();
+        let expected = format!(
+            "cannot see {} (permission denied): run `commit-boost init` as a user that can read it",
+            key.display()
+        );
+        assert_eq!(err, expected);
         Ok(())
     }
 

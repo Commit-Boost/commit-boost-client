@@ -13,10 +13,7 @@
 //! ..  SSZ SignedExecutionPayloadBid
 //! ```
 
-use std::{
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 
 use axum::http::{HeaderMap, HeaderValue, Request, header::USER_AGENT};
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -30,13 +27,10 @@ use cb_common::{
 };
 use futures::StreamExt;
 use reqwest::StatusCode;
-use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_tungstenite::{
     Connector, connect_async_tls_with_config,
-    tungstenite::{
-        Bytes, Error as WsError, Message, client::IntoClientRequest, protocol::WebSocketConfig,
-    },
+    tungstenite::{Bytes, Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 use tracing::{debug, warn};
 use url::Url;
@@ -51,27 +45,9 @@ use crate::{
         RELAY_EPBS_STREAM_CONNECT_LATENCY, RELAY_EPBS_STREAM_INVALID_FRAMES,
         RELAY_EPBS_STREAM_UPDATES, RELAY_LATENCY, RELAY_STATUS_CODE,
     },
+    mev_boost::get_header_ws::{FRAME_PREFIX_LEN, MSG_BID, connect_failed, fork_from_wire},
+    utils::{format_gwei_as_eth, tls_config},
 };
-
-/// Frame prefix: message type + fork.
-const FRAME_PREFIX_LEN: usize = 2;
-
-const MSG_BID: u8 = 0x01;
-
-fn fork_from_wire(byte: u8) -> Option<ForkName> {
-    Some(match byte {
-        0 => ForkName::Base,
-        1 => ForkName::Altair,
-        2 => ForkName::Bellatrix,
-        3 => ForkName::Capella,
-        4 => ForkName::Deneb,
-        5 => ForkName::Electra,
-        6 => ForkName::Fulu,
-        7 => ForkName::Gloas,
-        8 => ForkName::Heze,
-        _ => return None,
-    })
-}
 
 type StreamOutcome = (StatusCode, Result<Option<RelayBid>, PbsError>);
 
@@ -205,41 +181,19 @@ async fn stream_bid(
         ?first_bid_latency,
         updates,
         invalid_frames,
+        value_eth = format_gwei_as_eth(bid.bid.data.message.value),
+        execution_payment_eth = format_gwei_as_eth(bid.bid.data.message.execution_payment),
+        block_hash = %bid.bid.data.message.block_hash,
+        builder_index = bid.bid.data.message.builder_index,
         "received new bid from ws stream"
     );
 
     (StatusCode::OK, Ok(Some(bid)))
 }
 
-/// A frame's bid, which must be for Gloas
-fn decode_bid((fork, body): (ForkName, Bytes)) -> Result<RelayBid, PbsError> {
-    if fork != ForkName::Gloas {
-        return Err(PbsError::WebSocket(format!("bid for {fork}, expected gloas")));
-    }
-    let bid = decode_ssz_bid(&body, fork)?;
+fn decode_bid(body: Bytes) -> Result<RelayBid, PbsError> {
+    let bid = decode_ssz_bid(&body, ForkName::Gloas)?;
     Ok(RelayBid { bid, body, encoding: EncodingType::Ssz })
-}
-
-/// A relay rejecting the handshake puts the reason in the body, which
-/// tungstenite's own `Display` drops. The body is only what arrived alongside
-/// the headers, so it can be partial or empty.
-fn connect_failed(err: &WsError) -> StreamOutcome {
-    let WsError::Http(res) = err else {
-        return (TRANSPORT_ERROR_STATUS, Err(PbsError::WebSocketConnect(err.to_string())));
-    };
-
-    let code = res.status();
-    let body = res.body().as_deref().unwrap_or_default();
-    let msg = if body.is_empty() {
-        format!("rejected with {code}")
-    } else {
-        format!("rejected with {code}: {}", String::from_utf8_lossy(body))
-    };
-
-    // A 2xx handshake answer is a failed connect, not a delivered bid
-    let code = if code.is_success() { TRANSPORT_ERROR_STATUS } else { code };
-
-    (code, Err(PbsError::WebSocketConnect(msg)))
 }
 
 fn build_handshake_request(
@@ -275,46 +229,28 @@ fn build_handshake_request(
     Ok(request)
 }
 
-fn parse_frame(payload: Bytes) -> Result<(ForkName, Bytes), PbsError> {
-    let &[msg_type, fork_byte] = payload
+/// The bid in a frame, which must be a bid for Gloas
+fn parse_frame(payload: Bytes) -> Result<Bytes, PbsError> {
+    let &[msg_type, fork] = payload
         .first_chunk::<FRAME_PREFIX_LEN>()
         .ok_or_else(|| PbsError::WebSocket(format!("frame too short: {} bytes", payload.len())))?;
 
     if msg_type != MSG_BID {
         return Err(PbsError::WebSocket(format!("unknown message type: {msg_type}")));
     }
+    if fork_from_wire(fork) != Some(ForkName::Gloas) {
+        return Err(PbsError::WebSocket(format!("bid for fork {fork}, expected gloas")));
+    }
 
-    let fork = fork_from_wire(fork_byte)
-        .ok_or_else(|| PbsError::WebSocket(format!("unknown fork: {fork_byte}")))?;
-
-    Ok((fork, payload.slice(FRAME_PREFIX_LEN..)))
-}
-
-/// One TLS config for every ePBS stream connection. Left to tokio-tungstenite
-/// it is rebuilt per connect, which reparses the root store and, worse, gives
-/// each connection its own session cache: every slot then pays a full handshake
-/// instead of a resumed one. The provider is named explicitly because rustls is
-/// built with both `ring` and `aws-lc-rs` here, so the default builder needs a
-/// process-wide install to pick one.
-fn tls_config() -> &'static Arc<ClientConfig> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    CONFIG.get_or_init(|| {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        Arc::new(
-            ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("aws-lc-rs supports tls 1.2 and 1.3")
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
-    })
+    Ok(payload.slice(FRAME_PREFIX_LEN..))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gloas on the wire
+    const FORK_GLOAS: u8 = 7;
 
     fn bid_frame(fork_byte: u8, bid: &[u8]) -> Bytes {
         let mut frame = vec![MSG_BID, fork_byte];
@@ -323,84 +259,40 @@ mod tests {
     }
 
     #[test]
-    fn test_fork_from_wire_covers_all_forks() {
-        let forks = ForkName::list_all();
-
-        for (byte, fork) in forks.iter().enumerate() {
-            if *fork <= ForkName::Base {
-                continue;
-            }
-            assert_eq!(fork_from_wire(byte as u8), Some(*fork), "fork {fork} unmapped");
-        }
-
-        assert_eq!(fork_from_wire(forks.len() as u8), None);
-    }
-
-    #[test]
     fn test_parse_frame() {
         assert!(matches!(
-            parse_frame(bid_frame(6, &[1, 2, 3])),
-            Ok((ForkName::Fulu, bid)) if bid.as_ref() == [1, 2, 3]
+            parse_frame(bid_frame(FORK_GLOAS, &[1, 2, 3])),
+            Ok(bid) if bid.as_ref() == [1, 2, 3]
         ));
-
         // Empty bid payload is well-formed at this layer, SSZ decoding rejects it
-        assert!(matches!(parse_frame(bid_frame(6, &[])), Ok((ForkName::Fulu, _))));
+        assert!(parse_frame(bid_frame(FORK_GLOAS, &[])).is_ok());
 
         for bad in [
             // Truncated prefix
             Bytes::from_static(&[]),
             Bytes::from_static(&[MSG_BID]),
-            // Unknown fork
+            // Another fork, or an unknown one
+            bid_frame(FORK_GLOAS - 1, &[1]),
             bid_frame(0xff, &[1]),
             // Unknown message type
-            Bytes::from_static(&[0xff, 6]),
+            Bytes::from_static(&[0xff, FORK_GLOAS]),
         ] {
             assert!(matches!(parse_frame(bad), Err(PbsError::WebSocket(_))));
         }
     }
 
+    // The auth carries the proposer's signature, so its header is sensitive and
+    // stays out of debug output
     #[test]
-    fn test_connect_failed_carries_relay_reason() {
-        let rejected = axum::http::Response::builder()
-            .status(401)
-            .body(Some(b"api key not registered".to_vec()))
-            .unwrap();
-
-        let (status, res) = connect_failed(&WsError::Http(Box::new(rejected)));
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        let Err(PbsError::WebSocketConnect(msg)) = res else { panic!("wrong outcome") };
-        assert!(msg.contains("401"), "{msg}");
-        assert!(msg.contains("api key not registered"), "{msg}");
-
-        // No body to add, and transport failures keep tungstenite's own message
-        let empty = axum::http::Response::builder().status(404).body(None).unwrap();
-        let (status, _) = connect_failed(&WsError::Http(Box::new(empty)));
-        assert_eq!(status, StatusCode::NOT_FOUND);
-
-        let (status, res) = connect_failed(&WsError::ConnectionClosed);
-        assert_eq!(status, TRANSPORT_ERROR_STATUS);
-        assert!(matches!(res, Err(PbsError::WebSocketConnect(_))));
-    }
-
-    // A url pointing at a plain http endpoint answers the handshake 200. That
-    // is the code the stream series uses for a delivered bid, so a failed
-    // handshake must never carry it.
-    #[test]
-    fn test_connect_failed_never_reports_a_success_code() {
-        for code in [200u16, 204, 299] {
-            let answered = axum::http::Response::builder().status(code).body(None).unwrap();
-            let (status, res) = connect_failed(&WsError::Http(Box::new(answered)));
-            assert_eq!(
-                status, TRANSPORT_ERROR_STATUS,
-                "handshake answered {code} counted as a served stream"
-            );
-            let Err(PbsError::WebSocketConnect(msg)) = res else { panic!("wrong outcome") };
-            assert!(msg.contains(&code.to_string()), "{msg}");
-        }
-
-        // A relay's own rejection code still reaches the series unchanged
-        let moved = axum::http::Response::builder().status(302).body(None).unwrap();
-        let (status, _) = connect_failed(&WsError::Http(Box::new(moved)));
-        assert_eq!(status, StatusCode::FOUND);
+    fn test_handshake_request_auth_is_sensitive() {
+        let pubkey = "0x8b5602ce59fb113eec6a6d917909b45e10560e69a4caa384d9006ab4fa1616c4883f89b4c731fcc932fac1b3b8bf82d6";
+        let url = format!("http://{pubkey}@relay.example.com");
+        let config = serde_json::from_value(serde_json::json!({ "url": url })).unwrap();
+        let relay = RelayClient::new(config).unwrap();
+        let url = Url::parse("ws://relay.example.com/stream").unwrap();
+        let request = build_handshake_request(&[1, 2, 3], &relay, &HeaderMap::new(), &url, 1_000)
+            .expect("a handshake request");
+        let auth = request.headers().get(HEADER_REQUEST_AUTH).expect("the auth header");
+        assert!(auth.is_sensitive());
     }
 }

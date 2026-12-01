@@ -5,6 +5,8 @@ use cb_cli::docker_init::{CB_COMPOSE_FILE, CB_ENV_FILE};
 // Fixtures
 // ---------------------------------------------------------------------------
 
+const DELEGATE_PUBKEY: &str = "0x8b5602ce59fb113eec6a6d917909b45e10560e69a4caa384d9006ab4fa1616c4883f89b4c731fcc932fac1b3b8bf82d6";
+
 const MINIMAL_PBS_TOML: &str = r#"
 chain = "Holesky"
 [pbs]
@@ -35,8 +37,16 @@ fn cmd() -> Command {
     Command::new(cargo::cargo_bin!())
 }
 
-/// Writes `contents` to `cb.toml` inside `dir` and returns the path.
+/// Writes `contents` to `cb.toml` inside `dir`, with a delegate key file there
+/// for `init` to mount, and returns the path.
 fn write_config(dir: &tempfile::TempDir, contents: &str) -> std::path::PathBuf {
+    let key = dir.path().join("delegate.json");
+    std::fs::write(&key, format!("[\"{}\"]", "22".repeat(32))).expect("write test delegate key");
+    let delegate_key = format!(
+        "delegate_key = {{ pubkey = \"{DELEGATE_PUBKEY}\", loader = {{ key_path = \"{}\" }} }}",
+        key.display()
+    );
+    let contents = contents.replacen("[pbs]\n", &format!("[pbs]\n{delegate_key}\n"), 1);
     let path = dir.path().join("cb.toml");
     std::fs::write(&path, contents).expect("write test config");
     path

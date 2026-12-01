@@ -20,9 +20,12 @@ pub async fn handle_reload<S: BuilderApiState, A: BuilderApi<S>>(
 
     info!(ua, relay_check = prev_state.config.pbs_config.relay_check);
 
+    let caps = prev_state.caps.clone();
     match A::reload(prev_state).await {
-        Ok(new_state) => {
+        Ok(mut new_state) => {
             info!("config reload successful");
+            // Preferences come an epoch ahead, so their caps must outlive a reload
+            new_state.caps = caps;
 
             *state.write() = new_state;
 

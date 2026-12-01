@@ -36,9 +36,6 @@ timeout_get_header_ms = 950
 # run on different hosts. Must be above 0 and under one slot, 12000 on mainnet (https://commit-boost.github.io/commit-boost-client/get_started/epbs#timing)
 # OPTIONAL, DEFAULT: 20
 # proposer_deadline_buffer_ms = 20
-# (from v0.12.0-rc1) ePBS only: whether to dial a builder the auth data names when none of the key's relay entries match it, else answer 400 (https://commit-boost.github.io/commit-boost-client/get_started/epbs#builders-outside-your-config)
-# OPTIONAL, DEFAULT: true
-# dial_unconfigured_builders = true
 # Timeout in milliseconds for the `submit_blinded_block` call to relays.
 # OPTIONAL, DEFAULT: 4000
 timeout_get_payload_ms = 4000
@@ -46,6 +43,7 @@ timeout_get_payload_ms = 4000
 # OPTIONAL, DEFAULT: 3000
 timeout_register_validator_ms = 3000
 # Whether to skip signature verification of headers and pubkey matching against the relay pubkey
+# PBS only: an ePBS bid names its builder by index, so the beacon node checks its signature
 # OPTIONAL, DEFAULT: false
 skip_sigverify = false
 # Minimum bid in ETH that will be accepted from `get_header`
@@ -87,6 +85,16 @@ validator_registration_batch_size = ""
 # OPTIONAL, DEFAULT: 384
 mux_registry_refresh_interval_seconds = 384
 
+# (unreleased, from v0.12.0-rc2) The delegate key that signs one ePBS request auth per relay, read by a loader
+# (https://commit-boost.github.io/commit-boost-client/get_started/epbs#create-delegate-key)
+# Released binaries before v0.12.0-rc2 ignore this section
+# REQUIRED
+[pbs.delegate_key]
+# Its public key: the validator client's auth_data for its one Commit-Boost entry
+pubkey = "0x8b5602ce59fb113eec6a6d917909b45e10560e69a4caa384d9006ab4fa1616c4883f89b4c731fcc932fac1b3b8bf82d6"
+# Its keys, in the forms of [signer.local.loader], at absolute paths `commit-boost init` mounts into the PBS container
+loader = { keys_path = "/etc/commit-boost/delegate/keys", secrets_path = "/etc/commit-boost/delegate/password.txt", format = "lodestar" }
+
 # The PBS service needs one or more [[relays]] as defined below.
 [[relays]]
 # Relay ID to use in telemetry
@@ -116,6 +124,7 @@ get_params = { param1 = "value1", param2 = "value2" }
 # OPTIONAL, DEFAULT: "http"
 get_header = "http"
 # Whether to enable timing games, as tuned by `target_first_request_ms` and `frequency_get_header_ms`.
+# (unreleased, from v0.12.0-rc2) After Gloas they also time ePBS bid requests over HTTP (https://commit-boost.github.io/commit-boost-client/get_started/epbs#timing)
 # NOTE: if neither `target_first_request_ms` nor `frequency_get_header_ms` is set, this flag has no effect.
 #
 # These values should be carefully chosen for each relay, as each relay has different latency and timing games setups.
@@ -192,7 +201,7 @@ late_in_slot_time_ms = 1500
 timeout_get_header_ms = 900
 # For each mux, one or more [[mux.relays]] can be defined, which will be used for the matching validator pubkeys
 # For `get_header`, only the relays defined here will be used, and the relays defined in the main [[relays]] config will be ignored
-# (from v0.12.0-rc1) For ePBS, each key's builder config decides which builders are asked for that key (https://commit-boost.github.io/commit-boost-client/get_started/epbs#routing-by-auth-data)
+# (unreleased, from v0.12.0-rc2) ePBS bid and builder preferences requests for these keys also go only to the relays defined here
 # The fields specified here are the same as in [[relays]] (headers, get_params, get_header, enable_timing_games, target_first_request_ms, frequency_get_header_ms)
 [[mux.relays]]
 id = "mux-relay-1"
