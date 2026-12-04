@@ -888,16 +888,20 @@ mod tests {
             assert!(drift < DEADLINE_SLACK, "row {row}: {drift:?}");
         }
 
-        // Into the current slot, the target counts from the slot's start
+        // Into the current slot, the target counts from the slot's start, so
+        // the request goes 300 ms after the target is set, however long the
+        // setup before the bid request takes
         let current = upcoming_slot() - 2;
         let target_ms = ms_into_slot(current, Chain::Hoodi) + 300;
+        let target_at = Instant::now() + Duration::from_millis(300);
         let relay = serde_json::json!({ "enable_timing_games": true, "target_first_request_ms": target_ms });
         let (addr, requests) = start_sequence_relay(vec![Some((current, 3))]).await;
         let (_, bid, started) = bid_from(addr, relay, current, 1000).await;
         assert!(bid.is_some());
         let [(at, timeout_ms)] = requests.lock().unwrap()[..] else { panic!("one request") };
-        let waited = (at - started).as_millis() as u64;
-        assert!((250..800).contains(&waited), "{waited} ms");
+        // ms_into_slot counts whole milliseconds, so the request can go a little early
+        assert!(at + Duration::from_millis(50) >= target_at, "{:?} early", target_at - at);
+        assert!(at < target_at + Duration::from_millis(500), "{:?} late", at - target_at);
         let drift = deadline_drift(at, timeout_ms, started + Duration::from_millis(budget_ms));
         assert!(drift < DEADLINE_SLACK, "{drift:?}");
     }
