@@ -19,8 +19,8 @@ use axum::http::{HeaderMap, HeaderValue, Request, header::USER_AGENT};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use cb_common::{
     pbs::{
-        ForkName, HEADER_REQUEST_AUTH, HEADER_START_TIME_UNIX_MS, HEADER_TIMEOUT_MS, RelayClient,
-        error::PbsError,
+        ForkName, GetExecutionPayloadBidParams, HEADER_REQUEST_AUTH, HEADER_START_TIME_UNIX_MS,
+        HEADER_TIMEOUT_MS, RelayClient, error::PbsError,
     },
     utils::utcnow_ms,
     wire::{CONSENSUS_VERSION_HEADER, EncodingType, GLOAS_CONSENSUS_VERSION},
@@ -35,7 +35,7 @@ use tokio_tungstenite::{
 use tracing::{debug, warn};
 use url::Url;
 
-use super::execution_payload_bid::{RelayBid, decode_ssz_bid};
+use super::execution_payload_bid::{RelayBid, decode_ssz_bid, is_for};
 use crate::{
     constants::{
         GET_EXECUTION_PAYLOAD_BID_STREAM_ENDPOINT_TAG, MAX_SIZE_GET_HEADER_RESPONSE,
@@ -51,21 +51,24 @@ use crate::{
 
 type StreamOutcome = (StatusCode, Result<Option<RelayBid>, PbsError>);
 
-/// Open a stream to the relay and return its latest bid at the deadline
+/// Open a stream to the relay and return its latest bid for the slot and
+/// parent at the deadline
 pub(super) async fn get_execution_payload_bid_ws(
+    params: &GetExecutionPayloadBidParams,
     auth_ssz: &[u8],
     relay: &RelayClient,
     send_headers: &HeaderMap,
     url: Url,
     timeout_ms: u64,
 ) -> Result<Option<RelayBid>, PbsError> {
-    let (status, res) = stream_bid(auth_ssz, relay, send_headers, url, timeout_ms).await;
+    let (status, res) = stream_bid(params, auth_ssz, relay, send_headers, url, timeout_ms).await;
     let endpoint = GET_EXECUTION_PAYLOAD_BID_STREAM_ENDPOINT_TAG;
     RELAY_STATUS_CODE.with_label_values(&[status.as_str(), endpoint, &relay.id]).inc();
     res
 }
 
 async fn stream_bid(
+    params: &GetExecutionPayloadBidParams,
     auth_ssz: &[u8],
     relay: &RelayClient,
     send_headers: &HeaderMap,
@@ -109,6 +112,7 @@ async fn stream_bid(
     let mut first_bid_latency: Option<Duration> = None;
     let mut updates = 0usize;
     let mut invalid_frames = 0usize;
+    let mut off_target = 0usize;
     let mut stream_error = None;
 
     loop {
@@ -135,12 +139,24 @@ async fn stream_bid(
         };
 
         match parse_frame(payload).and_then(decode_bid) {
-            Ok(bid) => {
+            Ok(bid) if is_for(&bid, params) => {
                 updates += 1;
                 if first_bid_latency.is_none() {
                     first_bid_latency = Some(start_request.elapsed());
                 }
                 latest = Some(bid);
+            }
+            // Leaves the latest bid for this slot and parent in place
+            Ok(bid) => {
+                off_target += 1;
+                if off_target == 1 {
+                    let bid_slot = bid.bid.data.message.slot;
+                    warn!(
+                        relay_id = relay.id.as_ref(),
+                        %bid_slot,
+                        "ws bid is for another slot or parent, skipping"
+                    );
+                }
             }
             Err(err) => {
                 invalid_frames += 1;
@@ -165,7 +181,13 @@ async fn stream_bid(
             return (TRANSPORT_ERROR_STATUS, Err(err));
         }
 
-        debug!(relay_id = relay.id.as_ref(), ?connect_latency, invalid_frames, "no bid");
+        debug!(
+            relay_id = relay.id.as_ref(),
+            ?connect_latency,
+            invalid_frames,
+            off_target,
+            "no bid"
+        );
         return (StatusCode::NO_CONTENT, Ok(None));
     };
 
@@ -181,6 +203,7 @@ async fn stream_bid(
         ?first_bid_latency,
         updates,
         invalid_frames,
+        off_target,
         value_eth = format_gwei_as_eth(bid.bid.data.message.value),
         execution_payment_eth = format_gwei_as_eth(bid.bid.data.message.execution_payment),
         block_hash = %bid.bid.data.message.block_hash,

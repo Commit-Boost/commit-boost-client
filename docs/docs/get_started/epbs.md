@@ -204,7 +204,7 @@ A builder answers an HTTP bid request once, so a better bid it makes after answe
 
 Compatible builders serve the ePBS bid stream, at `ws(s)://<relay host>/eth/v1/builder/execution_payload_bid_stream/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey}`. Set `get_header = "stream"` on its relay entry, just as for [PBS streaming](./configuration.md#bid-streaming). The handshake carries the same request as the HTTP bid request: the builder's delegated auth goes in the `X-Request-Auth` header, and the entry's `headers` are sent too.
 
-For each bid request to a streaming builder, Commit-Boost opens the stream and returns the latest streamed bid that decodes. A stream that fails to connect, because of a connection error or a handshake answered with anything but the upgrade, `204` included, is retried over HTTP with the time left, with the entry's timing games. A handshake still unanswered at the deadline, or a stream that breaks before a bid, leaves that builder out of the auction. That includes a builder that does not serve the stream, if its refusal comes after the deadline.
+For each bid request to a streaming builder, Commit-Boost opens the stream and returns the latest streamed bid that decodes and is for the requested slot and parent. A stream that fails to connect, because of a connection error or a handshake answered with anything but the upgrade, `204` included, is retried over HTTP with the time left, with the entry's timing games. A handshake still unanswered at the deadline, or a stream that breaks before a bid, leaves that builder out of the auction. That includes a builder that does not serve the stream, if its refusal comes after the deadline.
 
 :::warning
 Set `"stream"` only on builders that serve it.

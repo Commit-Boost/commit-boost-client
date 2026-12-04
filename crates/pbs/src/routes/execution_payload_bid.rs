@@ -209,14 +209,20 @@ fn proposer_value(bid: &RelayBid, cap: Option<u64>) -> u64 {
 }
 
 fn bid_is_for(relay_id: &str, bid: &RelayBid, params: &GetExecutionPayloadBidParams) -> bool {
-    let message = &bid.bid.data.message;
-    let is_for = message.slot.as_u64() == params.slot &&
-        message.parent_block_hash.into_root() == params.parent_hash &&
-        message.parent_block_root == params.parent_root;
-    if !is_for {
-        warn!(relay_id, bid_slot = %message.slot, "bid is for another slot or parent, dropped");
+    if is_for(bid, params) {
+        return true;
     }
-    is_for
+    let bid_slot = bid.bid.data.message.slot;
+    warn!(relay_id, %bid_slot, "bid is for another slot or parent, dropped");
+    false
+}
+
+/// Whether the bid is for the requested slot and both parents
+pub(super) fn is_for(bid: &RelayBid, params: &GetExecutionPayloadBidParams) -> bool {
+    let message = &bid.bid.data.message;
+    message.slot.as_u64() == params.slot &&
+        message.parent_block_hash.into_root() == params.parent_hash &&
+        message.parent_block_root == params.parent_root
 }
 
 /// One relay's bid, over its stream or HTTP. A relay that errors or times out,
@@ -300,7 +306,8 @@ async fn stream_execution_payload_bid(
     timeout_ms: u64,
 ) -> Result<Option<RelayBid>, PbsError> {
     let started = Instant::now();
-    let res = get_execution_payload_bid_ws(&body, &relay, &send_headers, url, timeout_ms).await;
+    let res =
+        get_execution_payload_bid_ws(&params, &body, &relay, &send_headers, url, timeout_ms).await;
     let elapsed_ms = started.elapsed().as_millis() as u64;
     let timeout_left_ms = timeout_ms.saturating_sub(elapsed_ms);
     match res {
@@ -1139,6 +1146,20 @@ mod tests {
         let scrape = TextEncoder::new().encode_to_string(&PBS_METRICS_REGISTRY.gather()).unwrap();
         let invalid = format!(r#"relay_epbs_stream_invalid_frames_total{{relay_id="{relay_id}"}}"#);
         assert!(!scrape.contains(&invalid), "{invalid}");
+    }
+
+    // A later bid for another parent leaves the earlier bid for this one as
+    // the relay's bid, as over HTTP
+    #[tokio::test]
+    async fn test_epbs_stream_keeps_the_latest_bid_for_the_parent() {
+        let mut other_parent = relay_bid(90, 0).bid.data;
+        other_parent.message.parent_block_root = B256::repeat_byte(1);
+        let mut frame = vec![0x01, 7];
+        frame.extend(other_parent.as_ssz_bytes());
+        let messages = vec![bid_frame(80, 0), Message::Binary(frame.into())];
+        let (relay, _) = start_stream_relay(messages, ZERO, true).await;
+        let (_, bid) = bid_from_stream_relay(relay, 1_000).await;
+        assert_eq!(bid.expect("the bid for this parent").bid.data.message.value, 80);
     }
 
     // Dashboards and the docs select the stream series by name
