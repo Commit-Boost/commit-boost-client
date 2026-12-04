@@ -103,7 +103,7 @@ impl PbsService {
                             info!("configuration reloaded from file after update");
                         }
                         Err(err) => {
-                            warn!(%err, "failed to reload configuration from file after update");
+                            warn!(err = %format!("{err:#}"), "failed to reload configuration from file after update");
                         }
                     }
                 },

@@ -33,7 +33,8 @@ pub async fn handle_reload<S: BuilderApiState, A: BuilderApi<S>>(
             Ok((StatusCode::OK, "OK"))
         }
         Err(err) => {
-            error!(%err, "config reload failed");
+            // The whole chain, so the log says which step failed
+            error!(err = %format!("{err:#}"), "config reload failed");
 
             let err = PbsClientError::Internal;
             BEACON_NODE_STATUS
