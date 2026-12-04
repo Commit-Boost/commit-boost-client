@@ -18,7 +18,7 @@ use crate::{
     constants::SUBMIT_BUILDER_PREFERENCES_ENDPOINT_TAG,
     delegated_auth::{relay_auths, verify_validator_auth},
     error::PbsClientError,
-    state::{BuilderApiState, PbsState},
+    state::{BuilderApiState, CapInsert, PbsState},
     utils::{
         epbs_base_send_headers, join_detached_sends, log_mux_selection, post_expect_accepted,
         record_beacon_status, record_request_failure, slot_passed,
@@ -97,9 +97,19 @@ pub async fn submit_builder_preferences<S: BuilderApiState>(
     // The cap isn't signed, so the first valid preferences for a slot win. Kept
     // whatever the relays answer: the beacon node applies the cap either way
     let pubkey = &params.proposer_pubkey;
-    if let Some(first) = state.caps.insert_first(chain, pubkey, slot.as_u64(), cap, now_ms) {
-        info!(%slot, first, cap, "preferences already received for the slot, not forwarded");
-        return Ok(());
+    match state.caps.insert_first(chain, pubkey, slot.as_u64(), cap, now_ms) {
+        CapInsert::Kept => {}
+        CapInsert::Exists(first) => {
+            info!(%slot, first, cap, "preferences already received for the slot, not forwarded");
+            return Ok(());
+        }
+        // Validators sign auths for their own proposals, about 64 live at once,
+        // so a full map holds auths for slots they don't propose
+        CapInsert::Full => warn!(
+            %slot,
+            cap,
+            "too many proposer caps held, so bids for this slot rank by their whole execution payment"
+        ),
     }
     let auths = relay_auths(chain, delegate, relays, &request.auth);
 
@@ -147,4 +157,83 @@ pub async fn submit_builder_preferences<S: BuilderApiState>(
         .count();
     info!(accepted, relays = relays.len(), "builder preferences forwarded");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    use axum::http::Method;
+    use cb_common::{
+        config::{PbsModuleConfig, RelayConfig},
+        pbs::{BuilderPreferences, BuilderRequestAuth, DelegateKey, RelayClient},
+        signature::sign_builder_request_auth,
+        types::{BlsSecretKey, Chain},
+    };
+    use lh_types::Slot;
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    // A full cap store is Commit-Boost's own limit, so the preferences still
+    // reach the relays and the beacon node gets 202
+    #[tokio::test]
+    async fn test_full_cap_store_still_forwards() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let posts = Arc::new(AtomicU64::new(0));
+        let counted = posts.clone();
+        let relay = axum::Router::new().fallback(move |method: Method| async move {
+            if method == Method::POST {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+            StatusCode::ACCEPTED
+        });
+        tokio::spawn(async move { axum::serve(listener, relay).await });
+
+        let chain = Chain::Hoodi;
+        let proposer = BlsSecretKey::random();
+        let delegate = DelegateKey::new(BlsSecretKey::random());
+        let url = format!("http://{}@{addr}", BlsSecretKey::random().public_key());
+        let config = serde_json::json!({ "id": "relay", "url": url });
+        let relay =
+            RelayClient::new(serde_json::from_value::<RelayConfig>(config).unwrap()).unwrap();
+        let state = PbsState::new(
+            PbsModuleConfig {
+                chain,
+                endpoint: addr,
+                pbs_config: Arc::new(serde_json::from_value(serde_json::json!({})).unwrap()),
+                relays: vec![relay.clone()],
+                all_relays: vec![relay],
+                signer_client: None,
+                registry_muxes: None,
+                mux_lookup: None,
+                delegate_key: delegate.clone(),
+            },
+            Default::default(),
+        );
+
+        let now_ms = utcnow_ms();
+        let slot = (now_ms / 1000 - chain.genesis_time_sec()) / chain.slot_time_sec() + 2;
+        let filler = BlsSecretKey::random().public_key();
+        let mut far = slot + 1_000;
+        while state.caps.insert_first(chain, &filler, far, 1, now_ms) != CapInsert::Full {
+            far += 1;
+        }
+
+        let data = delegate.pubkey().serialize().to_vec().try_into().unwrap();
+        let auth = sign_builder_request_auth(chain, &proposer, BuilderRequestAuth {
+            data,
+            slot: Slot::new(slot),
+        });
+        let preferences = BuilderPreferences { max_execution_payment: 5 };
+        let request = BuilderPreferencesRequest { preferences, auth };
+        let params = SubmitBuilderPreferencesParams { proposer_pubkey: proposer.public_key() };
+        submit_builder_preferences(params, request, HeaderMap::new(), state.clone()).await.unwrap();
+        assert_eq!(posts.load(Ordering::Relaxed), 1);
+        assert_eq!(state.caps.get(&proposer.public_key(), slot), None);
+    }
 }

@@ -40,10 +40,19 @@ const MAX_PROPOSER_CAPS: usize = 1024;
 #[derive(Default)]
 pub(crate) struct ProposerCaps(Mutex<HashMap<(BlsPublicKey, u64), u64>>);
 
+/// What became of a cap given to [`ProposerCaps::insert_first`]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CapInsert {
+    Kept,
+    /// The slot already had a cap, this one
+    Exists(u64),
+    /// The map is full, so the cap was dropped
+    Full,
+}
+
 impl ProposerCaps {
-    /// Keeps `cap` for the proposer's `slot` unless it already has one, which
-    /// it returns, and drops the caps of passed slots. Once the map is full, a
-    /// new slot's cap is dropped.
+    /// Keeps `cap` for the proposer's `slot` unless it already has one, and
+    /// drops the caps of passed slots
     pub(crate) fn insert_first(
         &self,
         chain: Chain,
@@ -51,17 +60,18 @@ impl ProposerCaps {
         slot: u64,
         cap: u64,
         now_ms: u64,
-    ) -> Option<u64> {
+    ) -> CapInsert {
         let mut caps = self.0.lock();
         caps.retain(|(_, slot), _| !slot_passed(*slot, chain, now_ms));
         let key = (pubkey.clone(), slot);
         if let Some(&first) = caps.get(&key) {
-            return Some(first);
+            return CapInsert::Exists(first);
         }
-        if caps.len() < MAX_PROPOSER_CAPS {
-            caps.insert(key, cap);
+        if caps.len() >= MAX_PROPOSER_CAPS {
+            return CapInsert::Full;
         }
-        None
+        caps.insert(key, cap);
+        CapInsert::Kept
     }
 
     pub(crate) fn get(&self, pubkey: &BlsPublicKey, slot: u64) -> Option<u64> {
@@ -136,8 +146,8 @@ mod tests {
         let (a, b) = (BlsSecretKey::random().public_key(), BlsSecretKey::random().public_key());
         let caps = ProposerCaps::default();
         let now_ms = timestamp_of_slot_start_millis(100, chain);
-        assert_eq!(caps.insert_first(chain, &a, 100, 5, now_ms), None);
-        assert_eq!(caps.insert_first(chain, &a, 100, 7, now_ms), Some(5));
+        assert_eq!(caps.insert_first(chain, &a, 100, 5, now_ms), CapInsert::Kept);
+        assert_eq!(caps.insert_first(chain, &a, 100, 7, now_ms), CapInsert::Exists(5));
         caps.insert_first(chain, &b, 101, 9, now_ms);
         assert_eq!(caps.get(&a, 100), Some(5));
         assert_eq!(caps.get(&b, 100), None);
@@ -152,7 +162,7 @@ mod tests {
         for slot in 200..200 + MAX_PROPOSER_CAPS as u64 {
             full.insert_first(chain, &a, slot, 1, now_ms);
         }
-        full.insert_first(chain, &b, 200, 2, now_ms);
+        assert_eq!(full.insert_first(chain, &b, 200, 2, now_ms), CapInsert::Full);
         assert_eq!(full.get(&b, 200), None);
     }
 }
