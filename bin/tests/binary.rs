@@ -37,14 +37,18 @@ fn cmd() -> Command {
     Command::new(cargo::cargo_bin!())
 }
 
-/// Writes `contents` to `cb.toml` inside `dir`, with a delegate key file there
-/// for `init` to mount, and returns the path.
+/// Writes `contents` to `cb.toml` inside `dir`, with a delegate keystore and
+/// password file there for `init` to mount, and returns the path.
 fn write_config(dir: &tempfile::TempDir, contents: &str) -> std::path::PathBuf {
-    let key = dir.path().join("delegate.json");
-    std::fs::write(&key, format!("[\"{}\"]", "22".repeat(32))).expect("write test delegate key");
+    let keystore = dir.path().join("keystore.json");
+    let password = dir.path().join("password.txt");
+    for file in [&keystore, &password] {
+        std::fs::write(file, "").expect("write test delegate key file");
+    }
     let delegate_key = format!(
-        "delegate_key = {{ pubkey = \"{DELEGATE_PUBKEY}\", loader = {{ key_path = \"{}\" }} }}",
-        key.display()
+        "delegate_key = {{ pubkey = \"{DELEGATE_PUBKEY}\", keystore = \"{}\", password = \"{}\" }}",
+        keystore.display(),
+        password.display()
     );
     let contents = contents.replacen("[pbs]\n", &format!("[pbs]\n{delegate_key}\n"), 1);
     let path = dir.path().join("cb.toml");

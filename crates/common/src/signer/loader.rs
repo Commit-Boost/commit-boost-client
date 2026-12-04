@@ -57,32 +57,11 @@ impl SignerLoader {
     }
 
     pub fn load_from_env(self) -> eyre::Result<Vec<ConsensusSigner>> {
-        match self {
-            SignerLoader::File { key_path } => SignerLoader::File {
-                key_path: load_env_var(SIGNER_KEYS_ENV).map(PathBuf::from).unwrap_or(key_path),
-            },
-            SignerLoader::ValidatorsDir { keys_path, secrets_path, format } => {
-                SignerLoader::ValidatorsDir {
-                    keys_path: load_env_var(SIGNER_DIR_KEYS_ENV)
-                        .map(PathBuf::from)
-                        .unwrap_or(keys_path),
-                    secrets_path: load_env_var(SIGNER_DIR_SECRETS_ENV)
-                        .map(PathBuf::from)
-                        .unwrap_or(secrets_path),
-                    format,
-                }
-            }
-        }
-        .load_from_paths()
-    }
-
-    /// Loads from the configured paths, without the signer service's
-    /// environment overrides
-    pub fn load_from_paths(self) -> eyre::Result<Vec<ConsensusSigner>> {
         Ok(match self {
             SignerLoader::File { key_path } => {
-                let file = std::fs::read_to_string(&key_path)
-                    .wrap_err_with(|| format!("unable to read keys file {key_path:?}"))?;
+                let path = load_env_var(SIGNER_KEYS_ENV).map(PathBuf::from).unwrap_or(key_path);
+                let file = std::fs::read_to_string(path)
+                    .unwrap_or_else(|_| panic!("Unable to find keys file"));
 
                 let keys: Vec<FileKey> = serde_json::from_str(&file)?;
 
@@ -94,6 +73,11 @@ impl SignerLoader {
             SignerLoader::ValidatorsDir { keys_path, secrets_path, format } => {
                 // TODO: hacky way to load for now, we should support reading the
                 // definitions.yml file
+                let keys_path =
+                    load_env_var(SIGNER_DIR_KEYS_ENV).map(PathBuf::from).unwrap_or(keys_path);
+                let secrets_path =
+                    load_env_var(SIGNER_DIR_SECRETS_ENV).map(PathBuf::from).unwrap_or(secrets_path);
+
                 return match format {
                     ValidatorKeysFormat::Lighthouse => {
                         load_from_lighthouse_format(keys_path, secrets_path)

@@ -54,17 +54,21 @@ pub fn test_delegate() -> DelegateKey {
     DelegateKey::new(BlsSecretKey::deserialize(&TEST_DELEGATE_SECRET).unwrap())
 }
 
-/// `[pbs.delegate_key]` for `test_delegate`, loaded from a file
+/// `[pbs.delegate_key]` for `test_delegate`, from its keystore in
+/// `data/delegate`
 pub fn test_delegate_key_config() -> DelegateKeyConfig {
-    delegate_key_file_config(
-        test_delegate().pubkey().clone(),
-        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/data/delegate.json")),
-    )
+    delegate_keystore_config(test_delegate().pubkey().clone(), "keystore.json")
 }
 
-/// `[pbs.delegate_key]` for `pubkey`, loaded from the JSON list at `key_path`
-pub fn delegate_key_file_config(pubkey: BlsPublicKey, key_path: PathBuf) -> DelegateKeyConfig {
-    DelegateKeyConfig { pubkey: Some(pubkey), loader: Some(SignerLoader::File { key_path }) }
+/// `[pbs.delegate_key]` for `pubkey`, from the keystore `name` in
+/// `data/delegate`, whose keystores all share its `password.txt`
+pub fn delegate_keystore_config(pubkey: BlsPublicKey, name: &str) -> DelegateKeyConfig {
+    let dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/data/delegate"));
+    DelegateKeyConfig {
+        pubkey: Some(pubkey),
+        keystore: Some(dir.join(name)),
+        password: Some(dir.join("password.txt")),
+    }
 }
 
 pub fn get_local_address(port: u16) -> String {

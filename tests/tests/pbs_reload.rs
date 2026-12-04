@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 
-use alloy::hex;
 use cb_common::{
     config::{CONFIG_ENV, CommitBoostConfig, LogsSettings, PbsConfig, StaticPbsConfig},
     pbs::{GetExecutionPayloadBidResponse, RELOAD_PATH, RelayClient},
@@ -10,7 +9,7 @@ use cb_common::{
 use cb_tests::{
     mock_relay::MockRelayState,
     utils::{
-        auth_with, delegate_key_file_config, future_slot, generate_mock_relay, get_pbs_config,
+        auth_with, delegate_keystore_config, future_slot, generate_mock_relay, get_pbs_config,
         setup_pbs, signed_auth, spawn_mock_relay, test_proposer,
     },
 };
@@ -19,11 +18,9 @@ use reqwest::StatusCode;
 
 const NEW_KEY: [u8; 32] = [0x33; 32];
 
-/// Writes the config a reload reads: `relays`, with the delegate secret
-/// `NEW_KEY`
+/// Writes the config a reload reads: `relays`, with the delegate key
+/// `NEW_KEY` from its keystore
 fn write_config(dir: &Path, pbs_port: u16, relays: &[RelayClient]) -> Result<PathBuf> {
-    let key_path = dir.join("delegate.json");
-    std::fs::write(&key_path, format!("[\"{}\"]", hex::encode(NEW_KEY)))?;
     let pubkey = BlsSecretKey::deserialize(&NEW_KEY).unwrap().public_key();
     let pbs_config = PbsConfig {
         timeout_get_header_ms: 10_000,
@@ -31,7 +28,7 @@ fn write_config(dir: &Path, pbs_port: u16, relays: &[RelayClient]) -> Result<Pat
         timeout_register_validator_ms: 10_000,
         late_in_slot_time_ms: 20_000,
         register_validator_retry_limit: 1,
-        delegate_key: Some(delegate_key_file_config(pubkey, key_path)),
+        delegate_key: Some(delegate_keystore_config(pubkey, "new-keystore.json")),
         ..get_pbs_config(pbs_port)
     };
     let relay_config = |relay: &RelayClient| {

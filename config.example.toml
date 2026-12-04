@@ -85,15 +85,16 @@ validator_registration_batch_size = ""
 # OPTIONAL, DEFAULT: 384
 mux_registry_refresh_interval_seconds = 384
 
-# (unreleased, from v0.12.0-rc2) The delegate key that signs one ePBS request auth per relay, read by a loader
+# (unreleased, from v0.12.0-rc2) The delegate key that signs one ePBS request auth per relay
 # (https://commit-boost.github.io/commit-boost-client/get_started/epbs#create-delegate-key)
 # Released binaries before v0.12.0-rc2 ignore this section
 # REQUIRED
 [pbs.delegate_key]
 # Its public key: the validator client's auth_data for its one Commit-Boost entry
 pubkey = "0x8b5602ce59fb113eec6a6d917909b45e10560e69a4caa384d9006ab4fa1616c4883f89b4c731fcc932fac1b3b8bf82d6"
-# Its keys, in the forms of [signer.local.loader], at absolute paths `commit-boost init` mounts into the PBS container
-loader = { keys_path = "/etc/commit-boost/delegate/keys", secrets_path = "/etc/commit-boost/delegate/password.txt", format = "lodestar" }
+# Its EIP-2335 keystore and the keystore's password file, at absolute paths `commit-boost init` mounts into the PBS container
+keystore = "/etc/commit-boost/delegate/keystore.json"
+password = "/etc/commit-boost/delegate/password.txt"
 
 # The PBS service needs one or more [[relays]] as defined below.
 [[relays]]
