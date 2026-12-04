@@ -75,6 +75,9 @@ impl PbsService {
         if config_path.to_str() != Some("") {
             let state_for_watcher = state.clone();
             let config_path_for_watcher = config_path.clone();
+            // The watcher calls back on its own thread, and loading the config
+            // decrypts the delegate key on the runtime's blocking pool
+            let runtime = tokio::runtime::Handle::current();
             watcher = RecommendedWatcher::new(
                 move |result: Result<Event, Error>| {
                     match result {
@@ -91,9 +94,8 @@ impl PbsService {
 
                     // Reload the configuration when the file is modified
                     info!("detected change in PBS config file, reloading configuration");
-                    let result = futures::executor::block_on(load_pbs_config(Some(
-                        config_path_for_watcher.to_path_buf(),
-                    )));
+                    let result = runtime
+                        .block_on(load_pbs_config(Some(config_path_for_watcher.to_path_buf())));
                     match result {
                         Ok((new_config, _)) => {
                             let mut state = state_for_watcher.write();
@@ -101,7 +103,7 @@ impl PbsService {
                             info!("configuration reloaded from file after update");
                         }
                         Err(err) => {
-                            warn!(%err, "failed to reload configuration from file after update");
+                            warn!(err = %format!("{err:#}"), "failed to reload configuration from file after update");
                         }
                     }
                 },

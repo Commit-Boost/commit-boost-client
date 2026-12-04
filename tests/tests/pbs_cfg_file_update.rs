@@ -15,7 +15,8 @@ use cb_tests::{
     mock_relay::{MockRelayState, start_mock_relay_service_with_listener},
     mock_validator::MockValidator,
     utils::{
-        generate_mock_relay, get_free_listener, get_pbs_config, setup_test_env, to_pbs_config,
+        generate_mock_relay, get_free_listener, get_pbs_config, setup_test_env,
+        test_delegate_key_config, to_pbs_config,
     },
 };
 use eyre::Result;
@@ -67,7 +68,7 @@ async fn test_cfg_file_update() -> Result<()> {
         late_in_slot_time_ms: u64::MAX / 2, /* serde gets very upset about serializing u64::MAX
                                              * or anything close to it */
         proposer_deadline_buffer_ms: 50,
-        dial_unconfigured_builders: true,
+        delegate_key: Some(test_delegate_key_config()),
         extra_validation_enabled: false,
         rpc_url: None,
         ssv_node_api_url: Url::parse("http://example.com").unwrap(),
