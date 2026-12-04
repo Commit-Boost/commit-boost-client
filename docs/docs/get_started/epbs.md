@@ -47,7 +47,7 @@ The builder checks both signatures: the validator's, over the delegate public ke
 
 A builder must support this delegated auth to bid through Commit-Boost. If it doesn't, it responds with a `400` (for example "auth.message.data does not match this builder's hostname").
 
-The delegate key only signs request auths and isn't a validator key, so a leak leaves validator funds safe. A leaked delegate key lets its holder ask any builder that supports the delegated auth for bids, and send it builder preferences, as your validators, for any slot whose validator auth they have seen. To replace it, create a new key and change `auth_data` in your validator client and `[pbs.delegate_key]` in Commit-Boost; auths that name the old key stay usable until their slots pass. With `commit-boost init`, rerun it and restart Commit-Boost. If you replace the key's files in place, call `POST /reload` or restart Commit-Boost; it also reloads the key when its config file changes.
+The delegate key only signs request auths and isn't a validator key, so a leak leaves validator funds safe. A leaked delegate key lets its holder ask any builder that supports the delegated auth for bids, and send it builder preferences, as your validators, for any slot whose validator auth they have seen. To replace it, create a new key and write its keystore and password under new file names. Point `[pbs.delegate_key]` at them, with the new `pubkey`, and change `auth_data` in your validator client; auths that name the old key stay usable until their slots pass. With `commit-boost init`, rerun it and restart Commit-Boost, so the container mounts the new files. Run as a binary, Commit-Boost also loads the new key on `POST /reload` and when its config file changes.
 
 ## Setup
 
@@ -55,36 +55,20 @@ These steps are for a network where the Gloas fork is active. Before the fork, C
 
 ### 1. Create the delegate key {#create-delegate-key}
 
-The delegate key is a BLS key. Create a new key just for Commit-Boost, separate from your validator keys. Commit-Boost reads it from a local keystore, as the Signer service reads validator keys. In [step 2](#run-commit-boost), `[pbs.delegate_key]` names the key by its public key, `pubkey`, and sets the `loader` that reads it.
+The delegate key is a BLS key, like a validator key, created just for Commit-Boost. Create one with the tool you already use for validator keys, such as `new-mnemonic` in the [ethstaker-deposit-cli](https://github.com/eth-educators/ethstaker-deposit-cli), which writes an EIP-2335 keystore protected by a password you choose. Don't submit its deposit data or deposit any funds for this key: it only signs requests to builders. One delegate key covers every validator connected to Commit-Boost, and it can act only for a slot one of your validators has signed a request for. To [replace it](#delegate-key), create a new keystore, update Commit-Boost's config and your validator client's `auth_data`, and restart Commit-Boost.
 
-Create a keystore with the tool you use for validator keys, for example `new-mnemonic` in a deposit CLI, and don't use its deposit data. Copy the keystore into a directory of its own and write its password to a file:
+Store the keystore's password in a file. The keystore and the password file must be readable by the user Commit-Boost runs as, `10001` in its image, or by you when you run the binary; keep them private to that user. In Kubernetes, put both in a Secret mounted readable by user `10001`.
 
-```bash
-# /etc belongs to root: create the directory and make it yours
-sudo mkdir -p /etc/commit-boost/delegate
-sudo chown "$USER" /etc/commit-boost/delegate
-mkdir /etc/commit-boost/delegate/keys
-cp validator_keys/keystore-m_12381_3600_0_0_0-*.json /etc/commit-boost/delegate/keys/
-printf '%s' 'the keystore password' > /etc/commit-boost/delegate/password.txt
-find /etc/commit-boost/delegate -type f -exec chmod 400 {} +
-chmod 500 /etc/commit-boost/delegate/keys
-# 711 lets `commit-boost init`, run as you, check that the paths exist after the chown below
-chmod 711 /etc/commit-boost/delegate
-# 10001 is the user Commit-Boost runs as in its image; for the binary run as you, skip this
-sudo chown -R 10001:10001 /etc/commit-boost/delegate
-```
-
-`pubkey` is the keystore's `pubkey` field with `0x` in front. The config for step 2:
+`pubkey` is the keystore's `pubkey` field with `0x` in front. The config for step 2, with your own paths:
 
 ```toml
 [pbs.delegate_key]
 pubkey = "0x8b5602ce59fb113eec6a6d917909b45e10560e69a4caa384d9006ab4fa1616c4883f89b4c731fcc932fac1b3b8bf82d6"
-loader = { keys_path = "/etc/commit-boost/delegate/keys", secrets_path = "/etc/commit-boost/delegate/password.txt", format = "lodestar" }
+keystore = "/etc/commit-boost/delegate/keystore.json"
+password = "/etc/commit-boost/delegate/password.txt"
 ```
 
-`loader` takes the same forms as the Signer service's [loader](./configuration.md#local-signer), so `keys_path` and `secrets_path` can also be directories in a validator client's layout (`lighthouse`, `teku`, `lodestar`, `prysm` or `nimbus`), holding only the delegate key. Don't point them at your validator client's own keys: Commit-Boost would mount every validator's keystore and secret into its container and decrypt them all. It keeps only the key whose public key is `pubkey`, and warns when it found more than one. The `CB_SIGNER_LOADER_*` environment variables apply to the Signer service only, not to this loader.
-
-In Kubernetes, mount the key's files from a Secret at the loader's paths, readable by user `10001`.
+Commit-Boost decrypts that one keystore and checks that it holds `pubkey`. `commit-boost init` mounts each of the two files into the PBS container on its own, read-only at the same path.
 
 ### 2. Run Commit-Boost with your builders {#run-commit-boost}
 
@@ -99,7 +83,8 @@ port = 18550
 # From step 1. Absolute paths: `commit-boost init` mounts them into the container at the same paths
 [pbs.delegate_key]
 pubkey = "0x8b5602ce59fb113eec6a6d917909b45e10560e69a4caa384d9006ab4fa1616c4883f89b4c731fcc932fac1b3b8bf82d6"
-loader = { keys_path = "/etc/commit-boost/delegate/keys", secrets_path = "/etc/commit-boost/delegate/password.txt", format = "lodestar" }
+keystore = "/etc/commit-boost/delegate/keystore.json"
+password = "/etc/commit-boost/delegate/password.txt"
 
 [[relays]]
 id = "builder-a"
@@ -117,8 +102,8 @@ Some notes:
 - Commit-Boost uses the hostname of each relay entry's `url` as that builder's `auth_data`, the builder specs' default.
 - On a devnet, `chain` takes the [custom form](./configuration.md#custom-chains).
 - Commit-Boost doesn't read the Gloas fork from `chain`. It serves the PBS and ePBS endpoints side by side, and the beacon node calls the ones its fork uses.
-- If you run the image without `commit-boost init`, mount the loader's paths yourself and set `host = "0.0.0.0"` in `[pbs]` before you start it ([step 3](#commit-boost-url)).
-- Commit-Boost exits at startup if `[pbs.delegate_key]` is missing `pubkey` or `loader`, or if the loader's keys don't include `pubkey`.
+- If you run the image without `commit-boost init`, mount the keystore and password files yourself and set `host = "0.0.0.0"` in `[pbs]` before you start it ([step 3](#commit-boost-url)).
+- Commit-Boost exits at startup if `[pbs.delegate_key]` is missing `pubkey`, `keystore` or `password`, if the password doesn't decrypt the keystore, or if the keystore holds a key other than `pubkey`.
 - Commit-Boost doesn't check ePBS bids against the BLS public key in a relay entry's `url`, but the URL must carry it.
 - Commit-Boost needs at least one top-level `[[relays]]` entry (a relay entry only in a `[[mux]]` doesn't count), and by default it exits at startup unless one relay answers a status check. See [`relay_check`](./configuration.md#pbs-safety-and-tuning-options).
 
