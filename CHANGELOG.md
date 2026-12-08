@@ -81,3 +81,16 @@
 ### v0.11.1
 - Distrust the compromised eMudhra intermediate CAs. Relay connections and the header stream accepted a certificate issued with their keys, which anyone can now recompute. Updates `rustls-webpki` to 0.103.16 (RUSTSEC-2026-0382) and `webpki-roots` to 1.0.11, which also drops three eMudhra roots (RUSTSEC-2026-0381) (#516)
 - Update `rustls` to 0.23.46 to clear RUSTSEC-2026-0346 to 0349 (#516)
+
+### v0.12.1-rc1
+**Breaking changes**
+- ePBS requests are signed with a delegate key. The validator client has one builder entry, for Commit-Boost, whose `auth_data` is the delegate key's public key. For each relay, Commit-Boost signs a request auth with the delegate key that carries the validator's signature, so one validator signature per slot covers every relay. A relay that doesn't support the delegated auth answers `400` and is left out of the auction (#518)
+- `[pbs.delegate_key]` is required, also before the Gloas fork: its `pubkey`, the key's EIP-2335 `keystore`, and the keystore's `password` file. The PBS service exits at startup without it, and `commit-boost init` mounts both files into the PBS container (#518)
+- Routing an ePBS request to the builder named in its `auth_data`, and dialing builders outside the config, are removed with `dial_unconfigured_builders` (#518)
+
+**Features**
+- ePBS bid and builder preferences requests go to every relay for the key, or only the mux's relays for a muxed key, as `get_header` does. Timing games settings apply to ePBS bid requests over HTTP (#518)
+- The first builder preferences for a slot set the proposer's payment cap. Later ones get a `202` and are dropped (#518)
+
+**Security**
+- Clears the 10 advisories in v0.12.0-rc1's dependencies: `serde_json` 1.0.157 (RUSTSEC-2026-0649, 0650, 0659), `url` 2.5.9 (RUSTSEC-2026-0592), `quinn-proto` 0.11.19 and `quinn-udp` 0.5.16 (RUSTSEC-2026-0523, 0524, 0538), and `rustls-webpki` 0.103.17 with `webpki-roots` 1.0.12, which distrust the compromised eMudhra intermediate CAs as v0.11.1 does (RUSTSEC-2026-0381 to 0383) (#518, #519)

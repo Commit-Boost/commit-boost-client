@@ -20,7 +20,7 @@ If you run into an issue or have a question, please reach out on [X (Twitter)](h
 | `POST /reload` reverts a previous `POST /revoke_jwt` | Body override not persisted | [Hot reload > Body overrides and footguns](#body-overrides-and-footguns) |
 | Module starts but fails all signature requests | Shared secret mismatch, module missing from the signer's config, or clock skew beyond ~5 minutes | [Signer service > JWT auth failures](#jwt-auth-failures) |
 | Module container runs but PBS returns no headers | Relays unreachable or timing game expiring too early | [Cascading diagnostics > Scenario 3](#scenario-3-relay-timeout-causes-no-payload-cascade) |
-| (unreleased, from v0.12.0-rc2) ePBS bid requests fail, or the beacon node never uses a bid from Commit-Boost | Builder config, delegate key, or builders that don't support the delegated auth | [ePBS > Check it worked](./epbs.md#check-it-worked) |
+| (from v0.12.1-rc1) ePBS bid requests fail, or the beacon node never uses a bid from Commit-Boost | Builder config, delegate key, or builders that don't support the delegated auth | [ePBS > Check it worked](./epbs.md#check-it-worked) |
 | `docker compose` exits with `no such file` | Missing or misnamed config file or env file | [Docker / networking > Init failures](#init-failures) |
 
 ---
@@ -232,7 +232,7 @@ This will only happen if you received a header in the previous call, and if the 
 
 A beacon node calling the v2 route (`POST /eth/v2/builder/blinded_blocks`) logs `received unblinded block (v2)` instead.
 
-(unreleased, from v0.12.0-rc2) After the Gloas fork, a beacon node whose builder config points at Commit-Boost ([ePBS setup](./epbs.md#setup)) sends builder preferences, and asks for a bid and sends the signed block in place of get header and submit block.
+(from v0.12.1-rc1) After the Gloas fork, a beacon node whose builder config points at Commit-Boost ([ePBS setup](./epbs.md#setup)) sends builder preferences, and asks for a bid and sends the signed block in place of get header and submit block.
 
 #### Builder preferences {#builder-preferences}
 These arrive ahead of a key's proposal. Commit-Boost forwards them to every relay entry for the key, each with its own delegated auth ([ePBS > How Commit-Boost authenticates to builders](./epbs.md#delegate-key)). `accepted` counts the builders that answered `202`, out of `relays`. Each one that didn't is logged with its answer. In this example one builder wasn't ready yet, and one doesn't support the delegated auth.
