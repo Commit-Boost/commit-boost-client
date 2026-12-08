@@ -5,7 +5,7 @@ description: Run Commit-Boost for ePBS proposals after the Gloas fork
 # ePBS
 
 :::info Unreleased
-This page is for the ePBS design that signs builder requests with a delegate key (unreleased, from v0.12.0-rc2). v0.12.0-rc1 has an earlier ePBS design: it doesn't read `[pbs.delegate_key]`, so don't use it with this page. The `:latest` image doesn't have ePBS yet, so set the release's tag as `docker_image` in `[pbs]` when you use `commit-boost init`.
+This page is for the ePBS design that signs builder requests with a delegate key (from v0.12.1-rc1). v0.12.0-rc1 has an earlier ePBS design: it doesn't read `[pbs.delegate_key]`, so don't use it with this page. The `:latest` image doesn't have ePBS yet, so set the release's tag as `docker_image` in `[pbs]` when you use `commit-boost init`.
 :::
 
 From the Gloas fork, a proposer commits to a builder's signed execution payload bid instead of a blinded header, and the winning builder publishes the payload itself. Commit-Boost serves the [builder-API endpoints](https://ethereum.github.io/builder-specs/?urls.primaryName=dev) the beacon node calls for this, asks every builder in your config for the key, and returns the best bid.

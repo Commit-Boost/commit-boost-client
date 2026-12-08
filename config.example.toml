@@ -85,9 +85,9 @@ validator_registration_batch_size = ""
 # OPTIONAL, DEFAULT: 384
 mux_registry_refresh_interval_seconds = 384
 
-# (unreleased, from v0.12.0-rc2) The delegate key that signs one ePBS request auth per relay
+# (from v0.12.1-rc1) The delegate key that signs one ePBS request auth per relay
 # (https://commit-boost.github.io/commit-boost-client/get_started/epbs#create-delegate-key)
-# Released binaries before v0.12.0-rc2 ignore this section
+# Released binaries before v0.12.1-rc1 ignore this section
 # REQUIRED
 [pbs.delegate_key]
 # Its public key: the validator client's auth_data for its one Commit-Boost entry
@@ -125,7 +125,7 @@ get_params = { param1 = "value1", param2 = "value2" }
 # OPTIONAL, DEFAULT: "http"
 get_header = "http"
 # Whether to enable timing games, as tuned by `target_first_request_ms` and `frequency_get_header_ms`.
-# (unreleased, from v0.12.0-rc2) After Gloas they also time ePBS bid requests over HTTP (https://commit-boost.github.io/commit-boost-client/get_started/epbs#timing)
+# (from v0.12.1-rc1) After Gloas they also time ePBS bid requests over HTTP (https://commit-boost.github.io/commit-boost-client/get_started/epbs#timing)
 # NOTE: if neither `target_first_request_ms` nor `frequency_get_header_ms` is set, this flag has no effect.
 #
 # These values should be carefully chosen for each relay, as each relay has different latency and timing games setups.
@@ -202,7 +202,7 @@ late_in_slot_time_ms = 1500
 timeout_get_header_ms = 900
 # For each mux, one or more [[mux.relays]] can be defined, which will be used for the matching validator pubkeys
 # For `get_header`, only the relays defined here will be used, and the relays defined in the main [[relays]] config will be ignored
-# (unreleased, from v0.12.0-rc2) ePBS bid and builder preferences requests for these keys also go only to the relays defined here
+# (from v0.12.1-rc1) ePBS bid and builder preferences requests for these keys also go only to the relays defined here
 # The fields specified here are the same as in [[relays]] (headers, get_params, get_header, enable_timing_games, target_first_request_ms, frequency_get_header_ms)
 [[mux.relays]]
 id = "mux-relay-1"

@@ -1,4 +1,4 @@
-# ePBS (Gloas) config for Hoodi (unreleased, from v0.12.0-rc2). After the fork, Commit-Boost asks every relay entry for a key's
+# ePBS (Gloas) config for Hoodi (from v0.12.1-rc1). After the fork, Commit-Boost asks every relay entry for a key's
 # bids and forwards its builder preferences to each, signing each relay's request auth with the delegate key. Each
 # validator key's builder config has one entry for Commit-Boost, whose auth_data is the delegate public key
 # Commit-Boost logs at startup (https://commit-boost.github.io/commit-boost-client/get_started/epbs). Before the fork,
@@ -12,7 +12,7 @@ port = 18550
 # same host; raise it when they run on different hosts
 proposer_deadline_buffer_ms = 20
 
-# (unreleased, from v0.12.0-rc2) The ePBS delegate key (https://commit-boost.github.io/commit-boost-client/get_started/epbs#create-delegate-key)
+# (from v0.12.1-rc1) The ePBS delegate key (https://commit-boost.github.io/commit-boost-client/get_started/epbs#create-delegate-key)
 [pbs.delegate_key]
 pubkey = "0x8b5602ce59fb113eec6a6d917909b45e10560e69a4caa384d9006ab4fa1616c4883f89b4c731fcc932fac1b3b8bf82d6"
 keystore = "/etc/commit-boost/delegate/keystore.json"
