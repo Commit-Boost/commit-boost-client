@@ -17,6 +17,12 @@ chain = "Hoodi"
 [pbs]
 port = 18550
 
+# (unreleased, from v0.12.0-rc2) Required, also before the Gloas fork: the key Commit-Boost signs ePBS requests with (see ePBS > Create the delegate key)
+[pbs.delegate_key]
+pubkey = "0x8b5602ce59fb113eec6a6d917909b45e10560e69a4caa384d9006ab4fa1616c4883f89b4c731fcc932fac1b3b8bf82d6"
+keystore = "/etc/commit-boost/delegate/keystore.json"
+password = "/etc/commit-boost/delegate/password.txt"
+
 [[relays]]
 # Replace this with your relay's own URL, in the form scheme://<relay-pubkey>@<host>
 url = "https://0xa1cec75a3f0661e99299274182938151e8433c61a19222347ea1313d839229cb4ce4e3e5aa2bdeb71c8fcf1b084963c2@relay.example.com"
@@ -145,7 +151,7 @@ If the handshake fails, PBS falls back to a plain HTTP `get_header` at the relay
 
 There is no fallback if the handshake is still unanswered when the window ends (recorded as `555`), or if it fails too late to leave time for an HTTP request. There is also none once the stream is open. If it breaks before any bid arrives, that relay contributes no header for the slot (recorded as `556`). If a bid already arrived, PBS validates and returns it as usual.
 
-On a high-latency connection, where the handshake risks timing out, you can add the relay a second time with `get_header = "http"` and a different `id`. PBS asks both entries every slot and keeps the better bid, so the HTTP entry still returns a header when the stream does not. (from v0.12.0-rc1) After the Gloas fork only the first of the two entries serves [ePBS bids](./epbs.md#bid-streaming).
+On a high-latency connection, where the handshake risks timing out, you can add the relay a second time with `get_header = "http"` and a different `id`. PBS asks both entries every slot and keeps the better bid, so the HTTP entry still returns a header when the stream does not. (unreleased, from v0.12.0-rc2) After the Gloas fork, Commit-Boost asks both entries for [ePBS bids](./epbs.md#bid-streaming) too.
 
 ```toml
 [[relays]]

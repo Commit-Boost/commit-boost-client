@@ -6,6 +6,12 @@ chain = "Hoodi"
 [pbs]
 port = 18550
 
+# (unreleased, from v0.12.0-rc2) The ePBS delegate key (https://commit-boost.github.io/commit-boost-client/get_started/epbs#create-delegate-key)
+[pbs.delegate_key]
+pubkey = "0x8b5602ce59fb113eec6a6d917909b45e10560e69a4caa384d9006ab4fa1616c4883f89b4c731fcc932fac1b3b8bf82d6"
+keystore = "/etc/commit-boost/delegate/keystore.json"
+password = "/etc/commit-boost/delegate/password.txt"
+
 # Used for all validators except the ones in the mux
 [[relays]]
 id = "relay-1"

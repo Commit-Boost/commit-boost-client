@@ -1,4 +1,5 @@
 use std::{
+    fs, io,
     net::{Ipv4Addr, SocketAddr},
     path::{Component, Path, PathBuf},
     vec,
@@ -236,6 +237,43 @@ pub async fn handle_docker_init(config_path: PathBuf, output_dir: PathBuf) -> Re
     Ok(())
 }
 
+/// A read-only bind of the file at `path` at the same path inside the
+/// container
+fn mount_at_own_path(path: &Path, what: &str) -> eyre::Result<Volumes> {
+    // The container reads the config's path as written, so the mount target
+    // must be that same path
+    eyre::ensure!(
+        path.is_absolute(),
+        "{what} must be an absolute path to be mounted into cb_pbs: {}",
+        path.display()
+    );
+    // Docker resolves a mount source through symlinks but cleans its target
+    // as text, so `..` would point the two at different files
+    eyre::ensure!(
+        !path.components().any(|part| part == Component::ParentDir),
+        "{what} must not contain `..`: {}",
+        path.display()
+    );
+    // Docker's short volume syntax is colon-separated
+    eyre::ensure!(
+        !path.to_string_lossy().contains(':'),
+        "{what} must not contain a colon: {}",
+        path.display()
+    );
+    // `exists` and `is_file` read a permission error as a missing path
+    let is_file = match fs::metadata(path) {
+        Ok(metadata) => metadata.is_file(),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => eyre::bail!(
+            "cannot see {} (permission denied): run `commit-boost init` as a user that can read it",
+            path.display()
+        ),
+        Err(err) => eyre::bail!("cannot see {what} {}: {err}", path.display()),
+    };
+    eyre::ensure!(is_file, "{what} does not exist or is not a regular file: {}", path.display());
+    Ok(Volumes::Simple(format!("{}:{}:ro", path.display(), path.display())))
+}
+
 // Creates a PBS service
 fn create_pbs_service(service_config: &mut ServiceCreationInfo) -> eyre::Result<Service> {
     let metrics_port = service_config.metrics_port;
@@ -269,33 +307,24 @@ fn create_pbs_service(service_config: &mut ServiceCreationInfo) -> eyre::Result<
         }
     }
 
-    // Relay header secret files, mounted read-only at their own path so the
-    // config's `{ file = ... }` resolves inside the container unchanged
-    for path in cb_config.relay_header_files() {
-        eyre::ensure!(
-            path.is_absolute(),
-            "Relay header file must be an absolute path to be mounted into cb_pbs: {}",
-            path.display()
-        );
-        // Docker resolves a mount source through symlinks but cleans its target
-        // as text, so `..` would point the two at different files
-        eyre::ensure!(
-            !path.components().any(|part| part == Component::ParentDir),
-            "Relay header file must not contain `..`: {}",
-            path.display()
-        );
-        // Docker's short volume syntax is colon-separated
-        eyre::ensure!(
-            !path.to_string_lossy().contains(':'),
-            "Relay header file must not contain a colon: {}",
-            path.display()
-        );
-        eyre::ensure!(
-            path.is_file(),
-            "Relay header file does not exist or is not a regular file: {}",
-            path.display()
-        );
-        volumes.push(Volumes::Simple(format!("{}:{}:ro", path.display(), path.display())));
+    // Relay header secret files and the delegate key's keystore and password,
+    // mounted read-only at their own path so the config resolves inside the
+    // container unchanged
+    let mut mounted = cb_config.relay_header_files();
+    for path in &mounted {
+        volumes.push(mount_at_own_path(path, "Relay header file")?);
+    }
+    if let Some(key) = &cb_config.pbs.pbs_config.delegate_key {
+        for (path, what) in
+            [(&key.keystore, "Delegate keystore"), (&key.password, "Delegate password")]
+        {
+            // Docker refuses a container that mounts one path twice
+            if let Some(path) = path &&
+                mounted.insert(path.as_path())
+            {
+                volumes.push(mount_at_own_path(path, what)?);
+            }
+        }
     }
 
     for env in cb_config.relay_header_envs() {
@@ -1259,6 +1288,91 @@ mod tests {
             let err = create_pbs_service(&mut sc).unwrap_err();
             assert!(err.to_string().contains(expected), "{headers}: {err}");
         }
+        Ok(())
+    }
+
+    fn delegate_mounts(source: &str) -> eyre::Result<Vec<String>> {
+        let before = create_pbs_service(&mut minimal_service_config())?.volumes;
+        let mut sc = minimal_service_config();
+        sc.config_info.cb_config = toml::from_str(&format!(
+            r#"
+            chain = "Hoodi"
+            [pbs]
+            docker_image = "ghcr.io/commit-boost/commit-boost:latest"
+            [pbs.delegate_key]
+            pubkey = "0xa1cec75a3f0661e99299274182938151e8433c61a19222347ea1313d839229cb4ce4e3e5aa2bdeb71c8fcf1b084963c2"
+            {source}
+            "#
+        ))?;
+        let service = create_pbs_service(&mut sc)?;
+        Ok(service
+            .volumes
+            .into_iter()
+            .filter(|v| !before.contains(v))
+            .map(|v| match v {
+                Volumes::Simple(s) => s,
+                other => panic!("{other:?}"),
+            })
+            .collect())
+    }
+
+    /// The keystore and the password file are mounted read-only at their own
+    /// paths, once each, a symlink followed as Docker follows it
+    #[test]
+    fn test_create_pbs_service_mounts_delegate_key() -> eyre::Result<()> {
+        let keystore = tempfile::NamedTempFile::new()?;
+        let password = tempfile::NamedTempFile::new()?;
+        let dir = tempfile::tempdir()?;
+        let link = dir.path().join("keystore.json");
+        std::os::unix::fs::symlink(keystore.path(), &link)?;
+        let mount = |path: &Path| format!("{}:{}:ro", path.display(), path.display());
+        let source = |keystore: &Path, password: &Path| {
+            format!("keystore = \"{}\"\npassword = \"{}\"", keystore.display(), password.display())
+        };
+
+        for keystore in [keystore.path(), &link] {
+            let mounts = delegate_mounts(&source(keystore, password.path()))?;
+            assert_eq!(mounts, [mount(keystore), mount(password.path())]);
+        }
+        // one file named twice is mounted once
+        let mounts = delegate_mounts(&source(keystore.path(), keystore.path()))?;
+        assert_eq!(mounts, [mount(keystore.path())]);
+        for keystore in [dir.path(), Path::new("/nonexistent/keystore.json")] {
+            let err = delegate_mounts(&source(keystore, password.path())).unwrap_err();
+            let expected = format!(
+                "Delegate keystore does not exist or is not a regular file: {}",
+                keystore.display()
+            );
+            assert_eq!(err.to_string(), expected);
+        }
+        Ok(())
+    }
+
+    /// A path behind a directory the user can't search is reported as unseen,
+    /// not as missing
+    #[test]
+    fn test_mount_at_own_path_reports_permission_denied() -> eyre::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked)?;
+        let key = locked.join("delegate.json");
+        std::fs::write(&key, "[]")?;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+        let visible = std::fs::metadata(&key).is_ok();
+        let res = mount_at_own_path(&key, "Delegate keystore");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700))?;
+        // root searches any directory
+        if visible {
+            return Ok(());
+        }
+        let err = res.unwrap_err().to_string();
+        let expected = format!(
+            "cannot see {} (permission denied): run `commit-boost init` as a user that can read it",
+            key.display()
+        );
+        assert_eq!(err, expected);
         Ok(())
     }
 

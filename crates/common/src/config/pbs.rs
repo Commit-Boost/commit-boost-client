@@ -15,8 +15,10 @@ use alloy::{
     providers::{Provider, ProviderBuilder},
 };
 use docker_image::DockerImage;
-use eyre::{Context, Result, ensure};
+use eyre::{Context, Result, bail, ensure, eyre};
+use lh_eth2_keystore::Keystore;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use tracing::info;
 use url::Url;
 
 use super::{
@@ -31,8 +33,9 @@ use crate::{
         SignerConfig, TlsMode, load_env_var, load_file_from_env,
     },
     pbs::{
-        DEFAULT_PBS_PORT, DEFAULT_REGISTRY_REFRESH_SECONDS, DefaultTimeout, LATE_IN_SLOT_TIME_MS,
-        PROPOSER_DEADLINE_BUFFER_MS, REGISTER_VALIDATOR_RETRY_LIMIT, RelayClient, RelayEntry,
+        DEFAULT_PBS_PORT, DEFAULT_REGISTRY_REFRESH_SECONDS, DefaultTimeout, DelegateKey,
+        LATE_IN_SLOT_TIME_MS, PROPOSER_DEADLINE_BUFFER_MS, REGISTER_VALIDATOR_RETRY_LIMIT,
+        RelayClient, RelayEntry,
     },
     types::{BlsPublicKey, Chain, Jwt, ModuleId},
     utils::{
@@ -210,10 +213,9 @@ pub struct PbsConfig {
     /// asks the builder for `deadline - this`.
     #[serde(default = "default_u64::<PROPOSER_DEADLINE_BUFFER_MS>")]
     pub proposer_deadline_buffer_ms: u64,
-    /// ePBS only: whether to dial a builder the auth data names when no relay
-    /// entry matches it
-    #[serde(default = "default_bool::<true>")]
-    pub dial_unconfigured_builders: bool,
+    /// ePBS only: the key that signs the per-relay request auths. The
+    /// validator client's `auth_data` for Commit-Boost is its pubkey.
+    pub delegate_key: Option<DelegateKeyConfig>,
     /// Enable extra validation of get_header responses
     #[serde(default = "default_bool::<false>")]
     pub extra_validation_enabled: bool,
@@ -253,6 +255,8 @@ impl PbsConfig {
             "timeout_register_validator_ms must be greater than 0"
         );
         ensure!(self.late_in_slot_time_ms > 0, "late_in_slot_time_ms must be greater than 0");
+        let Some(delegate_key) = &self.delegate_key else { bail!(NO_DELEGATE_KEY) };
+        delegate_key.pubkey_and_files()?;
 
         // 0 leaves the bid no time to get back to the beacon node, and a slot or
         // more leaves the builder none, as the proposer's deadline is clamped to a slot
@@ -302,6 +306,32 @@ impl PbsConfig {
         );
 
         Ok(())
+    }
+}
+
+/// `[pbs.delegate_key]`: the delegate key's pubkey, its EIP-2335 keystore, and
+/// the file holding the keystore's password
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegateKeyConfig {
+    /// All optional only to name the section in the error when one is missing
+    pub pubkey: Option<BlsPublicKey>,
+    pub keystore: Option<PathBuf>,
+    pub password: Option<PathBuf>,
+}
+
+impl DelegateKeyConfig {
+    pub fn pubkey_and_files(&self) -> Result<(&BlsPublicKey, &Path, &Path)> {
+        let Some(pubkey) = &self.pubkey else {
+            bail!("[pbs.delegate_key] has no pubkey: set it to the delegate key's public key")
+        };
+        let Some(keystore) = &self.keystore else {
+            bail!("[pbs.delegate_key] has no keystore: set it to the delegate key's keystore file")
+        };
+        let Some(password) = &self.password else {
+            bail!("[pbs.delegate_key] has no password: set it to the keystore's password file")
+        };
+        Ok((pubkey, keystore, password))
     }
 }
 
@@ -355,6 +385,56 @@ pub struct PbsModuleConfig {
     pub registry_muxes: Option<HashMap<MuxKeysLoader, RuntimeMuxConfig>>,
     /// Lookup of pubkey to mux config
     pub mux_lookup: Option<HashMap<BlsPublicKey, RuntimeMuxConfig>>,
+    /// ePBS: signs the per-relay request auths
+    pub delegate_key: DelegateKey,
+}
+
+const NO_DELEGATE_KEY: &str =
+    "delegate key not found: set [pbs.delegate_key] to its pubkey, keystore and password";
+
+async fn load_delegate(pbs_config: &PbsConfig) -> Result<DelegateKey> {
+    let Some(config) = &pbs_config.delegate_key else { bail!(NO_DELEGATE_KEY) };
+    let (pubkey, keystore, password) = config.pubkey_and_files()?;
+    let (pubkey, keystore, password) = (pubkey.clone(), keystore.to_owned(), password.to_owned());
+    // Decrypting a keystore is slow
+    let key = tokio::task::spawn_blocking(move || load_delegate_key(pubkey, keystore, password))
+        .await??;
+    info!(pubkey = %key.pubkey(), "loaded the ePBS delegate key, the validator client's auth_data for Commit-Boost");
+    Ok(key)
+}
+
+/// The key in `keystore`, which must be `pubkey`. Read here step by step, as
+/// the signer's keystore loader reports every keystore failure alike.
+fn load_delegate_key(
+    pubkey: BlsPublicKey,
+    keystore: PathBuf,
+    password: PathBuf,
+) -> Result<DelegateKey> {
+    const READABLE: &str =
+        "the user Commit-Boost runs as, 10001 in its image, must be able to read it";
+    let json = std::fs::read_to_string(&keystore).wrap_err_with(|| {
+        format!("[pbs.delegate_key] can't read keystore {}: {READABLE}", keystore.display())
+    })?;
+    let parsed = Keystore::from_json_str(&json).map_err(|err| {
+        eyre!("[pbs.delegate_key] {} is not an EIP-2335 keystore: {err:?}", keystore.display())
+    })?;
+    let secret = std::fs::read(&password).wrap_err_with(|| {
+        format!("[pbs.delegate_key] can't read password file {}: {READABLE}", password.display())
+    })?;
+    let keypair = parsed.decrypt_keypair(&secret).map_err(|err| {
+        eyre!(
+            "[pbs.delegate_key] the password in {} doesn't decrypt {}: {err:?}",
+            password.display(),
+            keystore.display()
+        )
+    })?;
+    ensure!(
+        keypair.pk == pubkey,
+        "[pbs.delegate_key] keystore {} holds {}, not pubkey {pubkey}",
+        keystore.display(),
+        keypair.pk
+    );
+    Ok(DelegateKey::new(keypair.sk))
 }
 
 fn default_pbs() -> String {
@@ -418,6 +498,8 @@ pub async fn load_pbs_config(config_path: Option<PathBuf>) -> Result<(PbsModuleC
 
     let all_relays = all_relays.into_values().collect();
 
+    let delegate_key = load_delegate(&config.pbs.pbs_config).await?;
+
     Ok((
         PbsModuleConfig {
             chain: config.chain,
@@ -428,6 +510,7 @@ pub async fn load_pbs_config(config_path: Option<PathBuf>) -> Result<(PbsModuleC
             signer_client: None,
             registry_muxes,
             mux_lookup,
+            delegate_key,
         },
         config_path,
     ))
@@ -528,6 +611,8 @@ pub async fn load_pbs_custom_config<T: DeserializeOwned>() -> Result<(PbsModuleC
         None
     };
 
+    let delegate_key = load_delegate(&cb_config.pbs.static_config.pbs_config).await?;
+
     Ok((
         PbsModuleConfig {
             chain: cb_config.chain,
@@ -538,6 +623,7 @@ pub async fn load_pbs_custom_config<T: DeserializeOwned>() -> Result<(PbsModuleC
             signer_client,
             registry_muxes,
             mux_lookup,
+            delegate_key,
         },
         cb_config.pbs.extra,
     ))
@@ -555,16 +641,153 @@ fn default_public_ssv_api_url() -> Url {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
+    use std::{io::Write, time::Duration};
 
     use super::*;
-    use crate::config::test_env::{RELAY_URL, with_env};
+    use crate::{
+        config::test_env::{RELAY_URL, with_env},
+        types::BlsSecretKey,
+    };
 
-    fn config_with_buffer(buffer: u64) -> String {
+    const DELEGATE_KEY: &str = "[pbs.delegate_key]\n\
+         pubkey = \"0xb3a22e4a673ac7a153ab5b3c17a4dbef55f7e47210b20c0cbb0e66df5b36bb49ef808577610b034172e955d2312a61b9\"\n";
+    const KEYSTORE: &str = "keystore = \"/delegate/keystore.json\"\n";
+    const PASSWORD: &str = "password = \"/delegate/password.txt\"\n";
+
+    fn config_with(buffer: u64, delegate_key: &str) -> String {
         format!(
             "chain = \"Holesky\"\n[pbs]\nproposer_deadline_buffer_ms = {buffer}\n\
-             [[relays]]\nurl = \"{RELAY_URL}\"\n"
+             {delegate_key}[[relays]]\nurl = \"{RELAY_URL}\"\n"
         )
+    }
+
+    fn config_with_buffer(buffer: u64) -> String {
+        config_with(buffer, &format!("{DELEGATE_KEY}{KEYSTORE}{PASSWORD}"))
+    }
+
+    /// The section, its pubkey, its keystore and its password
+    #[tokio::test]
+    async fn test_delegate_key_source() {
+        for (delegate_key, expected) in [
+            (String::new(), Some("delegate key not found: set [pbs.delegate_key]")),
+            (
+                format!("[pbs.delegate_key]\n{KEYSTORE}{PASSWORD}"),
+                Some("[pbs.delegate_key] has no pubkey"),
+            ),
+            (format!("{DELEGATE_KEY}{PASSWORD}"), Some("[pbs.delegate_key] has no keystore")),
+            (format!("{DELEGATE_KEY}{KEYSTORE}"), Some("[pbs.delegate_key] has no password")),
+            (format!("{DELEGATE_KEY}{KEYSTORE}{PASSWORD}"), None),
+        ] {
+            let config: CommitBoostConfig =
+                toml::from_str(&config_with(20, &delegate_key)).unwrap();
+            let res = config.validate().await;
+            match expected {
+                Some(expected) => {
+                    let err = res.expect_err(&delegate_key);
+                    assert!(err.to_string().contains(expected), "{delegate_key}: {err}");
+                }
+                None => res.unwrap(),
+            }
+        }
+    }
+
+    /// A `[pbs]` key written after the section, which TOML reads into it, is
+    /// refused at load, naming the section's fields
+    #[test]
+    fn test_delegate_key_refuses_unknown_fields() {
+        let delegate_key =
+            format!("{DELEGATE_KEY}{KEYSTORE}{PASSWORD}timeout_get_header_ms = 500\n");
+        let Err(err) = toml::from_str::<CommitBoostConfig>(&config_with(20, &delegate_key)) else {
+            panic!("loaded {delegate_key}")
+        };
+        let expected = "unknown field `timeout_get_header_ms`, expected one of `pubkey`, \
+                        `keystore`, `password`";
+        assert!(err.to_string().contains(expected), "{err}");
+    }
+
+    /// A fixture key: its pubkey, its keystore, and its password file
+    fn fixture_key() -> (BlsPublicKey, PathBuf, PathBuf) {
+        let pubkey = "0xb3a22e4a673ac7a153ab5b3c17a4dbef55f7e47210b20c0cbb0e66df5b36bb49ef808577610b034172e955d2312a61b9";
+        let dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/data/keystores"));
+        let keystore = dir.join("keys").join(pubkey).join("voting-keystore.json");
+        (pubkey.parse().unwrap(), keystore, dir.join("secrets").join(pubkey))
+    }
+
+    fn delegate_config(pubkey: &BlsPublicKey, keystore: &Path, password: &Path) -> PbsConfig {
+        let mut config: PbsConfig = toml::from_str("").unwrap();
+        config.delegate_key = Some(DelegateKeyConfig {
+            pubkey: Some(pubkey.clone()),
+            keystore: Some(keystore.into()),
+            password: Some(password.into()),
+        });
+        config
+    }
+
+    #[tokio::test]
+    async fn test_delegate_key_from_keystore() {
+        let (pubkey, keystore, password) = fixture_key();
+        let key = load_delegate(&delegate_config(&pubkey, &keystore, &password)).await.unwrap();
+        assert_eq!(*key.pubkey(), pubkey);
+    }
+
+    /// A keystore decrypts off the runtime: a task on a one-thread runtime runs
+    /// while it decrypts
+    #[tokio::test]
+    async fn test_delegate_key_decrypts_off_the_runtime() {
+        let (pubkey, keystore, password) = fixture_key();
+        let config = delegate_config(&pubkey, &keystore, &password);
+        let (loaded, ticked) = tokio::join!(
+            async {
+                load_delegate(&config).await.unwrap();
+                std::time::Instant::now()
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                std::time::Instant::now()
+            },
+        );
+        assert!(ticked < loaded, "the runtime was blocked while the keystore decrypted");
+    }
+
+    /// A keystore holding another key, a missing file, a file that isn't a
+    /// keystore and a wrong password are each refused with their own error
+    #[tokio::test]
+    async fn test_delegate_key_not_loaded() {
+        let (pubkey, keystore, password) = fixture_key();
+        let other = BlsSecretKey::random().public_key();
+        let err = load_delegate(&delegate_config(&other, &keystore, &password)).await.unwrap_err();
+        let expected = format!(
+            "[pbs.delegate_key] keystore {} holds {pubkey}, not pubkey {other}",
+            keystore.display()
+        );
+        assert_eq!(err.to_string(), expected);
+
+        let mut wrong = tempfile::NamedTempFile::new().unwrap();
+        wrong.write_all(b"wrong").unwrap();
+        let missing = Path::new("/nonexistent/delegate");
+        let cases = [
+            (missing, password.as_path(), format!("can't read keystore {}", missing.display())),
+            (
+                password.as_path(),
+                password.as_path(),
+                format!("{} is not an EIP-2335", password.display()),
+            ),
+            (
+                keystore.as_path(),
+                missing,
+                format!("can't read password file {}", missing.display()),
+            ),
+            (
+                keystore.as_path(),
+                wrong.path(),
+                format!("the password in {} doesn't decrypt", wrong.path().display()),
+            ),
+        ];
+        for (keystore, password, expected) in cases {
+            let err = load_delegate(&delegate_config(&pubkey, keystore, password)).await;
+            let err = err.unwrap_err().to_string();
+            assert!(err.starts_with(&format!("[pbs.delegate_key] {expected}")), "{err}");
+        }
     }
 
     #[tokio::test]

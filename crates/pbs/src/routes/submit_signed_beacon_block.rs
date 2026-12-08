@@ -68,8 +68,7 @@ pub async fn submit_signed_beacon_block<S: BuilderApiState>(
                 timeout_ms,
                 SUBMIT_SIGNED_BEACON_BLOCK_ENDPOINT_TAG,
             )
-            .await?;
-            Ok(())
+            .await
         }
     }))
     .await;

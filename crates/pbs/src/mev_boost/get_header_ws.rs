@@ -12,10 +12,7 @@
 //! ..  SSZ SignedBuilderBid
 //! ```
 
-use std::{
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::time::Duration;
 
 use alloy::primitives::utils::format_ether;
 use axum::http::{HeaderValue, Request, header::USER_AGENT};
@@ -28,7 +25,6 @@ use cb_common::{
 };
 use futures::StreamExt;
 use reqwest::StatusCode;
-use rustls::{ClientConfig, RootCertStore, crypto::aws_lc_rs};
 use tokio::time::{Instant, sleep_until, timeout_at};
 use tokio_tungstenite::{
     Connector, connect_async_tls_with_config,
@@ -50,14 +46,15 @@ use crate::{
         RELAY_STREAM_INVALID_FRAMES, RELAY_STREAM_UPDATES,
     },
     mev_boost::get_header::decode_ssz_payload,
+    utils::tls_config,
 };
 
 /// Frame prefix: message type + fork.
-const FRAME_PREFIX_LEN: usize = 2;
+pub(crate) const FRAME_PREFIX_LEN: usize = 2;
 
-const MSG_BID: u8 = 0x01;
+pub(crate) const MSG_BID: u8 = 0x01;
 
-fn fork_from_wire(byte: u8) -> Option<ForkName> {
+pub(crate) fn fork_from_wire(byte: u8) -> Option<ForkName> {
     // TODO @nina: I don't see a point of extending a u8 for supporting older forks
     // we could rotate these instead, i.e. 0 becomes Heze, etc
     Some(match byte {
@@ -233,7 +230,7 @@ async fn stream_header(
 /// A relay rejecting the handshake puts the reason in the body, which
 /// tungstenite's own `Display` drops. The body is only what arrived alongside
 /// the headers, so it can be partial or empty.
-fn connect_failed(err: &WsError) -> StreamOutcome {
+pub(crate) fn connect_failed<T>(err: &WsError) -> (StatusCode, Result<T, PbsError>) {
     let WsError::Http(res) = err else {
         return (TRANSPORT_ERROR_STATUS, Err(PbsError::WebSocketConnect(err.to_string())));
     };
@@ -291,28 +288,6 @@ fn parse_frame(payload: Bytes) -> Result<(ForkName, Bytes), PbsError> {
         .ok_or_else(|| PbsError::WebSocket(format!("unknown fork: {fork_byte}")))?;
 
     Ok((fork, payload.slice(FRAME_PREFIX_LEN..)))
-}
-
-/// One TLS config for every stream connection. Left to tokio-tungstenite it is
-/// rebuilt per connect, which reparses the root store and, worse, gives each
-/// connection its own session cache: every slot then pays a full handshake
-/// instead of a resumed one. The provider is named explicitly because rustls is
-/// built with both `ring` and `aws-lc-rs` here, so the default builder needs a
-/// process-wide install to pick one.
-fn tls_config() -> &'static Arc<ClientConfig> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    CONFIG.get_or_init(|| {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-        Arc::new(
-            ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("aws-lc-rs supports tls 1.2 and 1.3")
-                .with_root_certificates(roots)
-                .with_no_client_auth(),
-        )
-    })
 }
 
 #[cfg(test)]
@@ -373,7 +348,7 @@ mod tests {
             .body(Some(b"api key not registered".to_vec()))
             .unwrap();
 
-        let (status, res) = connect_failed(&WsError::Http(Box::new(rejected)));
+        let (status, res) = connect_failed::<()>(&WsError::Http(Box::new(rejected)));
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         let Err(PbsError::WebSocketConnect(msg)) = res else { panic!("wrong outcome") };
         assert!(msg.contains("401"), "{msg}");
@@ -381,10 +356,10 @@ mod tests {
 
         // No body to add, and transport failures keep tungstenite's own message
         let empty = axum::http::Response::builder().status(404).body(None).unwrap();
-        let (status, _) = connect_failed(&WsError::Http(Box::new(empty)));
+        let (status, _) = connect_failed::<()>(&WsError::Http(Box::new(empty)));
         assert_eq!(status, StatusCode::NOT_FOUND);
 
-        let (status, res) = connect_failed(&WsError::ConnectionClosed);
+        let (status, res) = connect_failed::<()>(&WsError::ConnectionClosed);
         assert_eq!(status, TRANSPORT_ERROR_STATUS);
         assert!(matches!(res, Err(PbsError::WebSocketConnect(_))));
     }
@@ -396,7 +371,7 @@ mod tests {
     fn test_connect_failed_never_reports_a_success_code() {
         for code in [200u16, 204, 299] {
             let answered = axum::http::Response::builder().status(code).body(None).unwrap();
-            let (status, res) = connect_failed(&WsError::Http(Box::new(answered)));
+            let (status, res) = connect_failed::<()>(&WsError::Http(Box::new(answered)));
             assert_eq!(
                 status, TRANSPORT_ERROR_STATUS,
                 "handshake answered {code} counted as a served stream"
@@ -407,7 +382,7 @@ mod tests {
 
         // A relay's own rejection code still reaches the series unchanged
         let moved = axum::http::Response::builder().status(302).body(None).unwrap();
-        let (status, _) = connect_failed(&WsError::Http(Box::new(moved)));
+        let (status, _) = connect_failed::<()>(&WsError::Http(Box::new(moved)));
         assert_eq!(status, StatusCode::FOUND);
     }
 

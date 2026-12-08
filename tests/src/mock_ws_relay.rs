@@ -25,8 +25,7 @@ use tokio_tungstenite::{
     accept_hdr_async,
     tungstenite::{
         Message,
-        handshake::server::{ErrorResponse, Request, Response},
-        http::StatusCode,
+        handshake::server::{Request, Response},
     },
 };
 use tracing::debug;
@@ -69,9 +68,6 @@ pub struct MockWsRelayState {
     /// One frame per `(value, execution_payment)` in gwei, on the ePBS bid
     /// stream
     epbs_bids: Vec<(u64, u64)>,
-    /// Answer the ePBS stream handshake with 404, as a relay that streams only
-    /// get_header
-    no_epbs_stream: bool,
     /// Pause between updates
     update_interval: Duration,
     /// Keep the connection open after the last update, so PBS returns on its
@@ -80,9 +76,6 @@ pub struct MockWsRelayState {
     /// Precede each bid with frames PBS can't parse, which it must skip rather
     /// than treat as the end of the stream
     unknown_frames: bool,
-    /// Cut this many of the last ePBS bids short, so they do not decode
-    invalid_last_bids: usize,
-    handshake_attempts: AtomicU64,
     received_connections: AtomicU64,
     last_request: Mutex<Option<StreamRequest>>,
 }
@@ -94,12 +87,9 @@ impl MockWsRelayState {
             signer,
             bid_values: vec![U256::from(10)],
             epbs_bids: vec![(10, 0)],
-            no_epbs_stream: false,
             update_interval: Duration::ZERO,
             hold_open: false,
             unknown_frames: false,
-            invalid_last_bids: 0,
-            handshake_attempts: AtomicU64::new(0),
             received_connections: AtomicU64::new(0),
             last_request: Mutex::new(None),
         }
@@ -113,10 +103,6 @@ impl MockWsRelayState {
         Self { epbs_bids, ..self }
     }
 
-    pub fn without_epbs_stream(self) -> Self {
-        Self { no_epbs_stream: true, ..self }
-    }
-
     pub fn with_update_interval(self, update_interval: Duration) -> Self {
         Self { update_interval, ..self }
     }
@@ -127,16 +113,6 @@ impl MockWsRelayState {
 
     pub fn with_unknown_frames(self) -> Self {
         Self { unknown_frames: true, ..self }
-    }
-
-    pub fn with_invalid_last_bids(self, invalid_last_bids: usize) -> Self {
-        Self { invalid_last_bids, ..self }
-    }
-
-    /// Connections that reached the stream, counted before the handshake, so
-    /// one that never completes still shows
-    pub fn handshake_attempts(&self) -> u64 {
-        self.handshake_attempts.load(Ordering::Relaxed)
     }
 
     pub fn received_connections(&self) -> u64 {
@@ -163,18 +139,10 @@ pub async fn start_mock_ws_relay_service(
     }
 }
 
-// The handshake callback's Err type is fixed by tungstenite
-#[allow(clippy::result_large_err)]
 async fn serve_stream(state: Arc<MockWsRelayState>, stream: TcpStream) -> eyre::Result<()> {
-    state.handshake_attempts.fetch_add(1, Ordering::Relaxed);
     let mut request = None;
     let mut ws = accept_hdr_async(stream, |req: &Request, res: Response| {
         request = parse_request(req);
-        if state.no_epbs_stream && request.as_ref().is_some_and(|req| req.parent_root.is_some()) {
-            let mut not_found = ErrorResponse::new(None);
-            *not_found.status_mut() = StatusCode::NOT_FOUND;
-            return Err(not_found);
-        }
         Ok(res)
     })
     .await?;
@@ -193,8 +161,7 @@ async fn serve_stream(state: Arc<MockWsRelayState>, stream: TcpStream) -> eyre::
             }
         }
 
-        let is_invalid = i + state.invalid_last_bids >= n_bids;
-        let frame = bid_frame(&state, &request, i, is_invalid);
+        let frame = bid_frame(&state, &request, i);
         ws.send(Message::Binary(frame.into())).await?;
 
         if !state.update_interval.is_zero() {
@@ -213,12 +180,7 @@ async fn serve_stream(state: Arc<MockWsRelayState>, stream: TcpStream) -> eyre::
 }
 
 /// Frame `i` of the stream `request` asked for
-fn bid_frame(
-    state: &MockWsRelayState,
-    request: &StreamRequest,
-    i: usize,
-    invalid: bool,
-) -> Vec<u8> {
+fn bid_frame(state: &MockWsRelayState, request: &StreamRequest, i: usize) -> Vec<u8> {
     let (fork, bid) = match request.parent_root {
         Some(parent_root) => {
             let (value, execution_payment) = state.epbs_bids[i];
@@ -229,11 +191,7 @@ fn bid_frame(
                 value,
                 execution_payment,
             );
-            let mut bid = bid.as_ssz_bytes();
-            if invalid {
-                bid.truncate(10);
-            }
-            (FORK_GLOAS, bid)
+            (FORK_GLOAS, bid.as_ssz_bytes())
         }
         None => {
             let bid = mock_signed_builder_bid(
@@ -289,24 +247,23 @@ fn header(req: &Request, name: &str) -> Option<String> {
 }
 
 /// One relay serving its HTTP API and its bid stream on the same port, as a
-/// real relay does. Returns the two mock states and a stream-mode client for
-/// the relay.
+/// real relay does. Returns the stream's mock state and a stream-mode client
+/// for the relay.
 pub async fn start_mock_dual_relay(
-    http_state: MockRelayState,
     ws_state: MockWsRelayState,
-) -> eyre::Result<(Arc<MockRelayState>, Arc<MockWsRelayState>, RelayClient)> {
+) -> eyre::Result<(Arc<MockWsRelayState>, RelayClient)> {
     let http_listener = get_free_listener().await;
     let http_addr = http_listener.local_addr()?;
-    let pubkey = http_state.signer.public_key();
-    let http_state = Arc::new(http_state);
-    tokio::spawn(start_mock_relay_service_with_listener(http_state.clone(), http_listener));
+    let pubkey = ws_state.signer.public_key();
+    let http_state = Arc::new(MockRelayState::new(ws_state.chain, ws_state.signer.clone()));
+    tokio::spawn(start_mock_relay_service_with_listener(http_state, http_listener));
 
     let listener = get_free_listener().await;
     let port = listener.local_addr()?.port();
     let ws_state = Arc::new(ws_state);
     tokio::spawn(start_mock_dual_relay_service(ws_state.clone(), listener, http_addr));
 
-    Ok((http_state, ws_state, generate_mock_stream_relay(port, pubkey)?))
+    Ok((ws_state, generate_mock_stream_relay(port, pubkey)?))
 }
 
 /// A connection whose request asks for a websocket upgrade goes to the stream,

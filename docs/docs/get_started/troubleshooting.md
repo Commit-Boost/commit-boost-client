@@ -20,7 +20,7 @@ If you run into an issue or have a question, please reach out on [X (Twitter)](h
 | `POST /reload` reverts a previous `POST /revoke_jwt` | Body override not persisted | [Hot reload > Body overrides and footguns](#body-overrides-and-footguns) |
 | Module starts but fails all signature requests | Shared secret mismatch, module missing from the signer's config, or clock skew beyond ~5 minutes | [Signer service > JWT auth failures](#jwt-auth-failures) |
 | Module container runs but PBS returns no headers | Relays unreachable or timing game expiring too early | [Cascading diagnostics > Scenario 3](#scenario-3-relay-timeout-causes-no-payload-cascade) |
-| (from v0.12.0-rc1) ePBS bid requests fail, or the beacon node never uses a bid from Commit-Boost | Builder config or routing | [ePBS > Check it worked](./epbs.md#check-it-worked) |
+| (unreleased, from v0.12.0-rc2) ePBS bid requests fail, or the beacon node never uses a bid from Commit-Boost | Builder config, delegate key, or builders that don't support the delegated auth | [ePBS > Check it worked](./epbs.md#check-it-worked) |
 | `docker compose` exits with `no such file` | Missing or misnamed config file or env file | [Docker / networking > Init failures](#init-failures) |
 
 ---
@@ -232,33 +232,35 @@ This will only happen if you received a header in the previous call, and if the 
 
 A beacon node calling the v2 route (`POST /eth/v2/builder/blinded_blocks`) logs `received unblinded block (v2)` instead.
 
-(from v0.12.0-rc1) After the Gloas fork, a beacon node whose builder config points at Commit-Boost ([ePBS setup](./epbs.md#setup)) sends builder preferences, and asks for a bid and sends the signed block in place of get header and submit block.
+(unreleased, from v0.12.0-rc2) After the Gloas fork, a beacon node whose builder config points at Commit-Boost ([ePBS setup](./epbs.md#setup)) sends builder preferences, and asks for a bid and sends the signed block in place of get header and submit block.
 
 #### Builder preferences {#builder-preferences}
-These arrive ahead of a key's proposal, for each builder config entry that points at Commit-Boost. `relay_id` is the relay entry the request's auth data matched.
+These arrive ahead of a key's proposal. Commit-Boost forwards them to every relay entry for the key, each with its own delegated auth ([ePBS > How Commit-Boost authenticates to builders](./epbs.md#delegate-key)). `accepted` counts the builders that answered `202`, out of `relays`. Each one that didn't is logged with its answer. In this example one builder wasn't ready yet, and one doesn't support the delegated auth.
 
 ```text
-2026-10-13T06:45:37.007048Z  INFO : new request ua="Lodestar/v1.50.0/003bd66" slot=217 max_execution_payment=18446744073709551615 method=/eth/v1/builder/builder_preferences/{proposer_pubkey} req_id=175a3212-9fb4-4361-86c1-8027fc60e426 validator=0x8aec5129a518010912215e1887191da94be419b4e75904c2ea745e2d253d707c088fa5b2c46dade1d162affe9f7ab17b slot=217
-2026-10-13T06:45:37.008618Z  INFO : builder preferences submitted relay_id="builder-a" latency=1.530186ms method=/eth/v1/builder/builder_preferences/{proposer_pubkey} req_id=175a3212-9fb4-4361-86c1-8027fc60e426 validator=0x8aec5129a518010912215e1887191da94be419b4e75904c2ea745e2d253d707c088fa5b2c46dade1d162affe9f7ab17b slot=217
-2026-10-13T06:45:37.008635Z  INFO : Responded with 202 Accepted in 1 ms method=/eth/v1/builder/builder_preferences/{proposer_pubkey} req_id=175a3212-9fb4-4361-86c1-8027fc60e426 validator=0x8aec5129a518010912215e1887191da94be419b4e75904c2ea745e2d253d707c088fa5b2c46dade1d162affe9f7ab17b slot=217
+2026-11-30T18:59:59.096350Z  INFO : new request ua="Lodestar/v2.0.0/edba9f7" slot=32 max_execution_payment=200000000 method=/eth/v1/builder/builder_preferences/{proposer_pubkey} req_id=e0f8af4e-2ea6-4516-bba2-a756e4c7e02e validator=0x81ea9f74ef7d935b807474e38954ae3934856219a23e074954b2e860c5a3c400f9aedb42cd27cb4ceb697ca36d1e58cb slot=32
+2026-11-30T18:59:59.102185Z  WARN : relay did not accept the preferences relay_id="lodestar-builder" err=relay response error. Code: 503, err: "{\"code\":503,\"message\":\"Builder is not ready\"}" method=/eth/v1/builder/builder_preferences/{proposer_pubkey} req_id=e0f8af4e-2ea6-4516-bba2-a756e4c7e02e validator=0x81ea9f74ef7d935b807474e38954ae3934856219a23e074954b2e860c5a3c400f9aedb42cd27cb4ceb697ca36d1e58cb slot=32
+2026-11-30T18:59:59.102197Z  WARN : relay did not accept the preferences relay_id="buildoor-mux" err=relay response error. Code: 400, err: "{\"code\":400,\"message\":\"auth.message.data does not match this builder's hostname\"}\n" method=/eth/v1/builder/builder_preferences/{proposer_pubkey} req_id=e0f8af4e-2ea6-4516-bba2-a756e4c7e02e validator=0x81ea9f74ef7d935b807474e38954ae3934856219a23e074954b2e860c5a3c400f9aedb42cd27cb4ceb697ca36d1e58cb slot=32
+2026-11-30T18:59:59.102201Z  INFO : builder preferences forwarded accepted=1 relays=3 method=/eth/v1/builder/builder_preferences/{proposer_pubkey} req_id=e0f8af4e-2ea6-4516-bba2-a756e4c7e02e validator=0x81ea9f74ef7d935b807474e38954ae3934856219a23e074954b2e860c5a3c400f9aedb42cd27cb4ceb697ca36d1e58cb slot=32
+2026-11-30T18:59:59.102209Z  INFO : Responded with 202 Accepted in 5 ms method=/eth/v1/builder/builder_preferences/{proposer_pubkey} req_id=e0f8af4e-2ea6-4516-bba2-a756e4c7e02e validator=0x81ea9f74ef7d935b807474e38954ae3934856219a23e074954b2e860c5a3c400f9aedb42cd27cb4ceb697ca36d1e58cb slot=32
 ```
 
 #### Execution payload bid {#execution-payload-bid}
-At the proposal, the beacon node asks for a bid. `trustless_bid_eth` and `execution_payment_eth` are the bid's `value` and `execution_payment` in ETH.
+At the proposal, the beacon node asks for a bid, and Commit-Boost asks every relay entry for the key. `auction winner` names the builder whose bid it returns: `received` counts the bids it got, and `max_execution_payment_eth` is the proposer's cap from its preferences, up to which the execution payment counts towards the bid. `received header` repeats the returned bid, with its `value` as `trustless_bid_eth`.
 
 ```text
-2026-10-13T06:45:49.003814Z  INFO : new request ua="Lodestar/v1.50.0/003bd66" ms_into_slot=3 method=/eth/v1/builder/execution_payload_bid/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey} req_id=d23b0ff0-f2a0-43e7-af91-df730e598427 slot=217 parent_hash=0x220af2c1b11a44c0df886020cd3f7591274d911d025c3bbf09a8b15dcebf3e9d parent_root=0xcc60e279fa83e8de4660f76c8af1f8a72504feb2add92956fd2cb70dcfe86cf2 validator=0x8aec5129a518010912215e1887191da94be419b4e75904c2ea745e2d253d707c088fa5b2c46dade1d162affe9f7ab17b
-2026-10-13T06:45:49.005148Z  INFO : received header trustless_bid_eth="0.200000000" execution_payment_eth="0.000000000" block_hash=0x8670…8453 builder_index=1 method=/eth/v1/builder/execution_payload_bid/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey} req_id=d23b0ff0-f2a0-43e7-af91-df730e598427 slot=217 parent_hash=0x220af2c1b11a44c0df886020cd3f7591274d911d025c3bbf09a8b15dcebf3e9d parent_root=0xcc60e279fa83e8de4660f76c8af1f8a72504feb2add92956fd2cb70dcfe86cf2 validator=0x8aec5129a518010912215e1887191da94be419b4e75904c2ea745e2d253d707c088fa5b2c46dade1d162affe9f7ab17b
-2026-10-13T06:45:49.005165Z  INFO : Responded with 200 OK in 1 ms method=/eth/v1/builder/execution_payload_bid/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey} req_id=d23b0ff0-f2a0-43e7-af91-df730e598427 slot=217 parent_hash=0x220af2c1b11a44c0df886020cd3f7591274d911d025c3bbf09a8b15dcebf3e9d parent_root=0xcc60e279fa83e8de4660f76c8af1f8a72504feb2add92956fd2cb70dcfe86cf2 validator=0x8aec5129a518010912215e1887191da94be419b4e75904c2ea745e2d253d707c088fa5b2c46dade1d162affe9f7ab17b
+2026-11-30T19:22:35.003609Z  INFO : new request ua="Lodestar/v2.0.0/edba9f7" ms_into_slot=3 method=/eth/v1/builder/execution_payload_bid/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey} req_id=f6fa3755-993a-43b2-a0f9-5db026fe9b6d slot=129 parent_hash=0xa3f0f0e2fd17e972850d4d547d251d9d84e34e7d37b1e18dafd6087d9bdaeb90 parent_root=0x050672f54b60787d94688b908c4f95429e35b23f1d394561f32793c6d79358eb validator=0x8a8bb292bcc481070d3afdbbc8789e2ab4b29c9603936e6d85f5ff71e23fc5b6d61009f0fa636b5d5b2dc309d39e3d75
+2026-11-30T19:22:35.007629Z  INFO : auction winner relay_id="helix" value_eth="0.000000000" execution_payment_eth="0.299999999" max_execution_payment_eth="0.200000000" builder_index=1 received=1 method=/eth/v1/builder/execution_payload_bid/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey} req_id=f6fa3755-993a-43b2-a0f9-5db026fe9b6d slot=129 parent_hash=0xa3f0f0e2fd17e972850d4d547d251d9d84e34e7d37b1e18dafd6087d9bdaeb90 parent_root=0x050672f54b60787d94688b908c4f95429e35b23f1d394561f32793c6d79358eb validator=0x8a8bb292bcc481070d3afdbbc8789e2ab4b29c9603936e6d85f5ff71e23fc5b6d61009f0fa636b5d5b2dc309d39e3d75
+2026-11-30T19:22:35.007635Z  INFO : received header trustless_bid_eth="0.000000000" execution_payment_eth="0.299999999" block_hash=0x80f6…7229 builder_index=1 method=/eth/v1/builder/execution_payload_bid/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey} req_id=f6fa3755-993a-43b2-a0f9-5db026fe9b6d slot=129 parent_hash=0xa3f0f0e2fd17e972850d4d547d251d9d84e34e7d37b1e18dafd6087d9bdaeb90 parent_root=0x050672f54b60787d94688b908c4f95429e35b23f1d394561f32793c6d79358eb validator=0x8a8bb292bcc481070d3afdbbc8789e2ab4b29c9603936e6d85f5ff71e23fc5b6d61009f0fa636b5d5b2dc309d39e3d75
+2026-11-30T19:22:35.007646Z  INFO : Responded with 200 OK in 4 ms method=/eth/v1/builder/execution_payload_bid/{slot}/{parent_hash}/{parent_root}/{proposer_pubkey} req_id=f6fa3755-993a-43b2-a0f9-5db026fe9b6d slot=129 parent_hash=0xa3f0f0e2fd17e972850d4d547d251d9d84e34e7d37b1e18dafd6087d9bdaeb90 parent_root=0x050672f54b60787d94688b908c4f95429e35b23f1d394561f32793c6d79358eb validator=0x8a8bb292bcc481070d3afdbbc8789e2ab4b29c9603936e6d85f5ff71e23fc5b6d61009f0fa636b5d5b2dc309d39e3d75
 ```
 
-If the builder has no bid, or its request fails, you will see `no bid for slot` instead, and Commit-Boost answers the beacon node with a `204`.
+If no builder has a bid, or every request fails, you will see `no bid for slot` instead, and Commit-Boost answers the beacon node with a `204`.
 
 #### Signed beacon block {#signed-beacon-block}
 After the proposal, Commit-Boost forwards the signed block to every relay entry. `accepted` counts the builders that answered `202`.
 
 ```text
-2026-10-13T06:45:49.511187Z  INFO : new request ua="Lodestar/v1.50.0/003bd66" method=/eth/v1/builder/beacon_blocks req_id=40cea3e7-c1f3-4bd2-9e7c-e5a867ae64ce
-2026-10-13T06:45:49.516168Z  INFO : signed beacon block forwarded accepted=1 relays=1 method=/eth/v1/builder/beacon_blocks req_id=40cea3e7-c1f3-4bd2-9e7c-e5a867ae64ce
-2026-10-13T06:45:49.516184Z  INFO : Responded with 202 Accepted in 5 ms method=/eth/v1/builder/beacon_blocks req_id=40cea3e7-c1f3-4bd2-9e7c-e5a867ae64ce
+2026-11-30T19:22:35.512571Z  INFO : new request ua="Lodestar/v2.0.0/edba9f7" method=/eth/v1/builder/beacon_blocks req_id=45541dc5-b456-49e8-9200-b92e449b8715
+2026-11-30T19:22:35.514699Z  INFO : signed beacon block forwarded accepted=1 relays=3 method=/eth/v1/builder/beacon_blocks req_id=45541dc5-b456-49e8-9200-b92e449b8715
 ```

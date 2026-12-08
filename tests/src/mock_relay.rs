@@ -23,16 +23,16 @@ use axum::{
 use cb_common::{
     pbs::{
         BUILDER_V1_API_PATH, BUILDER_V2_API_PATH, BlobsBundle, BuilderBid, BuilderBidFulu,
-        BuilderPreferencesRequest, ExecutionPayloadBid, ExecutionPayloadElectra,
-        ExecutionPayloadHeaderFulu, ForkName, ForkVersionDecode, GET_EXECUTION_PAYLOAD_BID_PATH,
-        GET_HEADER_PATH, GET_STATUS_PATH, GetExecutionPayloadBidResponse, GetHeaderParams,
-        GetHeaderResponse, GetPayloadInfo, HEADER_START_TIME_UNIX_MS, HEADER_TIMEOUT_MS,
-        PayloadAndBlobs, REGISTER_VALIDATOR_PATH, SUBMIT_BLOCK_PATH,
-        SUBMIT_BUILDER_PREFERENCES_PATH, SUBMIT_SIGNED_BEACON_BLOCK_PATH, SignedBeaconBlock,
-        SignedBuilderBid, SignedBuilderRequestAuth, SignedExecutionPayloadBid,
+        BuilderPreferencesRequest, BuilderRequestAuth, ExecutionPayloadBid,
+        ExecutionPayloadElectra, ExecutionPayloadHeaderFulu, ForkName, ForkVersionDecode,
+        GET_EXECUTION_PAYLOAD_BID_PATH, GET_HEADER_PATH, GET_STATUS_PATH,
+        GetExecutionPayloadBidResponse, GetHeaderParams, GetHeaderResponse, GetPayloadInfo,
+        HEADER_START_TIME_UNIX_MS, HEADER_TIMEOUT_MS, PayloadAndBlobs, REGISTER_VALIDATOR_PATH,
+        SUBMIT_BLOCK_PATH, SUBMIT_BUILDER_PREFERENCES_PATH, SUBMIT_SIGNED_BEACON_BLOCK_PATH,
+        SignedBeaconBlock, SignedBuilderBid, SignedBuilderRequestAuth, SignedExecutionPayloadBid,
         SubmitBlindedBlockResponse,
     },
-    signature::sign_builder_root,
+    signature::{sign_builder_root, verify_builder_request_auth},
     types::{BlsPublicKey, BlsSecretKey, BlsSignature, Chain},
     utils::{TestRandomSeed, timestamp_of_slot_start_sec},
     wire::{
@@ -116,6 +116,10 @@ pub struct MockRelayState {
     bid_delay_ms: Option<u64>,
     /// The last `SignedBuilderRequestAuth` forwarded on a bid request
     received_auth: RwLock<Option<SignedBuilderRequestAuth>>,
+    /// The auth data this relay expects, its hostname
+    expected_auth_data: Vec<u8>,
+    /// The auth data and delegate of the last delegated auth that verified
+    received_delegation: RwLock<Option<(Vec<u8>, BlsPublicKey)>>,
     /// The `X-Timeout-Ms` of the last bid request
     received_bid_timeout_ms: RwLock<Option<u64>>,
     /// The raw `Eth-Consensus-Version` of the last bid request
@@ -130,6 +134,8 @@ pub struct MockRelayState {
     api_keys_seen: RwLock<HashMap<&'static str, String>>,
     /// Served as the bid's `value`
     trustless_bid_gwei: u64, // default 10
+    /// Served as the bid's `execution_payment`
+    execution_payment_gwei: u64, // default 0
     /// When true, an SSZ bid is served without `Eth-Consensus-Version`
     epbs_omit_consensus_version: bool,
     /// When true, a JSON bid is pretty-printed, so it differs from the compact
@@ -199,6 +205,15 @@ impl MockRelayState {
     pub fn received_bid_consensus_version(&self) -> Option<String> {
         self.received_bid_consensus_version.read().unwrap().clone()
     }
+    pub fn received_delegated_auth_data(&self) -> Option<Vec<u8>> {
+        self.received_delegation.read().unwrap().as_ref().map(|(auth_data, _)| auth_data.clone())
+    }
+    pub fn received_delegate(&self) -> Option<BlsPublicKey> {
+        self.received_delegation.read().unwrap().as_ref().map(|(_, delegate)| delegate.clone())
+    }
+    pub fn received_auth(&self) -> Option<SignedBuilderRequestAuth> {
+        self.received_auth.read().unwrap().clone()
+    }
     pub fn received_auth_data(&self) -> Option<Vec<u8>> {
         self.received_auth.read().unwrap().as_ref().map(|a| a.message.data.to_vec())
     }
@@ -225,6 +240,9 @@ impl MockRelayState {
     }
     pub fn set_response_override(&self, status: StatusCode) {
         *self.response_override.write().unwrap() = Some(status);
+    }
+    pub fn clear_response_override(&self) {
+        *self.response_override.write().unwrap() = None;
     }
     /// Api key seen on `endpoint`, one of the `*_ENDPOINT_TAG` constants
     pub fn api_key_seen(&self, endpoint: &str) -> Option<String> {
@@ -261,6 +279,8 @@ impl MockRelayState {
             received_preferences_pubkey: RwLock::new(None),
             bid_delay_ms: None,
             received_auth: RwLock::new(None),
+            expected_auth_data: b"0.0.0.0".to_vec(),
+            received_delegation: RwLock::new(None),
             received_bid_timeout_ms: RwLock::new(None),
             received_bid_consensus_version: RwLock::new(None),
             response_override: RwLock::new(None),
@@ -268,6 +288,7 @@ impl MockRelayState {
             received_get_header_accept: RwLock::new(None),
             api_keys_seen: RwLock::new(HashMap::new()),
             trustless_bid_gwei: 10,
+            execution_payment_gwei: 0,
             epbs_omit_consensus_version: false,
             pretty_json_bid: false,
             served_bid: RwLock::new(None),
@@ -286,6 +307,65 @@ impl MockRelayState {
 
     pub fn with_large_body(self) -> Self {
         Self { large_body: true, ..self }
+    }
+
+    pub fn with_expected_auth_data(self, expected_auth_data: &[u8]) -> Self {
+        Self { expected_auth_data: expected_auth_data.to_vec(), ..self }
+    }
+
+    pub fn with_execution_payment_gwei(self, execution_payment_gwei: u64) -> Self {
+        Self { execution_payment_gwei, ..self }
+    }
+
+    /// A request's auth, checked like a relay: a delegated auth when its
+    /// `data` carries `?delegate=`, else the proposer's auth data
+    fn check_request_auth(
+        &self,
+        auth: &SignedBuilderRequestAuth,
+        proposer: &BlsPublicKey,
+        slot: u64,
+    ) -> Result<(), (StatusCode, &'static str)> {
+        const DELEGATE: &[u8] = b"?delegate=";
+        let data = &auth.message.data[..];
+        let at = data.windows(DELEGATE.len()).position(|window| window == DELEGATE);
+        let Some(at) = at else {
+            return if data == &self.expected_auth_data[..] {
+                Ok(())
+            } else {
+                Err((StatusCode::BAD_REQUEST, "auth data is not this relay's"))
+            };
+        };
+        let bad_request = |reason| (StatusCode::BAD_REQUEST, reason);
+        if data[..at] != self.expected_auth_data[..] {
+            return Err(bad_request("delegated auth names another relay"));
+        }
+        let (delegate, signature) = std::str::from_utf8(&data[at + DELEGATE.len()..])
+            .ok()
+            .and_then(|params| params.split_once("&signature="))
+            .and_then(|(delegate, signature)| {
+                Some((
+                    delegate.parse::<BlsPublicKey>().ok()?,
+                    signature.parse::<BlsSignature>().ok()?,
+                ))
+            })
+            .ok_or(bad_request("undecodable delegation"))?;
+        if auth.message.slot.as_u64() != slot {
+            return Err(bad_request("auth slot"));
+        }
+        let proposer_auth = SignedBuilderRequestAuth {
+            message: BuilderRequestAuth {
+                data: delegate.serialize().to_vec().try_into().unwrap(),
+                slot: auth.message.slot,
+            },
+            signature,
+        };
+        if !verify_builder_request_auth(self.chain, proposer, &proposer_auth) ||
+            !verify_builder_request_auth(self.chain, &delegate, auth)
+        {
+            return Err((StatusCode::UNAUTHORIZED, "request auth signature"));
+        }
+        *self.received_delegation.write().unwrap() = Some((data[..at].to_vec(), delegate));
+        Ok(())
     }
 
     pub fn with_no_submit_block_v2(self) -> Self {
@@ -435,7 +515,7 @@ pub fn mock_execution_payload_bid(
 
 async fn handle_get_execution_payload_bid(
     State(state): State<Arc<MockRelayState>>,
-    Path((slot, parent_hash, parent_root, _pubkey)): Path<(u64, B256, B256, BlsPublicKey)>,
+    Path((slot, parent_hash, parent_root, pubkey)): Path<(u64, B256, B256, BlsPublicKey)>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
@@ -473,6 +553,9 @@ async fn handle_get_execution_payload_bid(
             EncodingType::Json => serde_json::from_slice::<SignedBuilderRequestAuth>(&body).ok(),
         };
         if let Some(auth) = auth {
+            if let Err(refusal) = state.check_request_auth(&auth, &pubkey, slot) {
+                return refusal.into_response();
+            }
             *state.received_auth.write().unwrap() = Some(auth);
         }
     }
@@ -481,10 +564,6 @@ async fn handle_get_execution_payload_bid(
     // fail on the bid endpoint (its bid is then dropped by PBS). The request was
     // already counted above.
     if let Some(status) = *state.response_override.read().unwrap() {
-        // An error body over PBS's 1 KiB read cap
-        if state.large_body() {
-            return (status, "x".repeat(2048)).into_response();
-        }
         return status.into_response();
     }
 
@@ -493,8 +572,13 @@ async fn handle_get_execution_payload_bid(
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
 
-    let data =
-        mock_execution_payload_bid(slot, parent_hash, parent_root, state.trustless_bid_gwei, 0);
+    let data = mock_execution_payload_bid(
+        slot,
+        parent_hash,
+        parent_root,
+        state.trustless_bid_gwei,
+        state.execution_payment_gwei,
+    );
 
     // Negotiate the RESPONSE encoding from the forwarded Accept, mirroring
     // handle_get_header: honor supported_content_types + the caller's Accept.
@@ -651,7 +735,7 @@ async fn handle_submit_builder_preferences(
     state.received_builder_preferences.fetch_add(1, Ordering::Relaxed);
     // A real builder keys preferences by proposer, so the path segment PBS sent
     // is part of what a test must be able to assert
-    *state.received_preferences_pubkey.write().unwrap() = Some(proposer_pubkey);
+    *state.received_preferences_pubkey.write().unwrap() = Some(proposer_pubkey.clone());
 
     let decoded = match get_content_type(&headers) {
         EncodingType::Json => serde_json::from_slice::<BuilderPreferencesRequest>(&body).ok(),
@@ -665,14 +749,14 @@ async fn handle_submit_builder_preferences(
     let Some(request) = decoded else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let slot = request.auth.message.slot.as_u64();
+    if let Err(refusal) = state.check_request_auth(&request.auth, &proposer_pubkey, slot) {
+        return refusal.into_response();
+    }
     *state.received_preferences.write().unwrap() = Some(request);
 
-    if let Some(status) = state.response_override.read().unwrap().as_ref() {
-        // An error body over PBS's 1 KiB read cap
-        if state.large_body() {
-            return (*status, "x".repeat(2048)).into_response();
-        }
-        return (*status).into_response();
+    if let Some(status) = *state.response_override.read().unwrap() {
+        return status.into_response();
     }
 
     StatusCode::ACCEPTED.into_response()

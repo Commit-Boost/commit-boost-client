@@ -142,13 +142,14 @@ impl RelayClient {
         let client =
             builder.default_headers(headers.clone()).timeout(DEFAULT_REQUEST_TIMEOUT).build()?;
 
-        Ok(Self {
+        let relay = Self {
             id: Arc::new(config.id().to_owned()),
             client,
             stream_url,
             stream_headers: Arc::new(headers),
             config: Arc::new(config),
-        })
+        };
+        Ok(relay)
     }
 
     pub fn pubkey(&self) -> &BlsPublicKey {
@@ -157,6 +158,11 @@ impl RelayClient {
 
     pub fn stream_headers(&self) -> &HeaderMap {
         &self.stream_headers
+    }
+
+    /// The auth data the relay expects: its URL hostname (builder-specs #168)
+    pub fn auth_data(&self) -> &str {
+        self.config.entry.url.host_str().unwrap_or_default()
     }
 
     // URL builders
@@ -279,13 +285,6 @@ impl RelayClient {
     }
 }
 
-/// `address`, the auth data before any `?`, as a builder URL. Only `http` and
-/// `https` count, since `builder-a:prod` parses as a URL too.
-pub fn decode_auth_data_url(address: &[u8]) -> Option<Url> {
-    let url = Url::parse(std::str::from_utf8(address).ok()?).ok()?;
-    matches!(url.scheme(), "http" | "https").then_some(url)
-}
-
 /// First 4 bytes of the value's SHA-256: enough to see a rotation
 /// across reloads, too short to identify a value on its own
 fn value_fingerprint(value: &str) -> String {
@@ -299,28 +298,23 @@ mod tests {
 
     use alloy::primitives::B256;
 
-    use super::{
-        GetHeaderRequest, RelayClient, RelayEntry, decode_auth_data_url, value_fingerprint,
-    };
+    use super::{GetHeaderRequest, RelayClient, RelayEntry, value_fingerprint};
     use crate::{
         config::{GetHeaderTransport, RelayConfig, test_env::RELAY_URL},
         utils::bls_pubkey_from_hex_unchecked,
     };
 
     #[test]
-    fn decode_auth_data_url_accepts_only_http_urls() {
-        let cases: [(&[u8], Option<&str>); 6] = [
-            (b"https://Builder-A.example.com:443/eth", Some("https://builder-a.example.com/eth")),
-            (b"http://10.0.0.1:18550", Some("http://10.0.0.1:18550/")),
-            // Opaque data and host:port parse as URLs with their own scheme
-            (b"builder-a:prod", None),
-            (b"localhost:18550", None),
-            (b"builder-a.example.com", None),
-            (b"http://1.1.1.1/\xff", None),
+    fn auth_data_is_the_hostname() {
+        let pubkey = "0xa1cec75a3f0661e99299274182938151e8433c61a19222347ea1313d839229cb4ce4e3e5aa2bdeb71c8fcf1b084963c2";
+        let cases = [
+            (format!("http://{pubkey}@Relay.Example.com:18550/eth"), "relay.example.com"),
+            (format!("http://{pubkey}@[2001:db8:0::1]:4040"), "[2001:db8::1]"),
         ];
-        for (data, expected) in cases {
-            let decoded = decode_auth_data_url(data).map(|url| url.to_string());
-            assert_eq!(decoded.as_deref(), expected, "{}", String::from_utf8_lossy(data));
+        for (url, expected) in cases {
+            let config =
+                serde_json::from_value::<RelayConfig>(serde_json::json!({ "url": url })).unwrap();
+            assert_eq!(RelayClient::new(config).unwrap().auth_data(), expected, "{url}");
         }
     }
 

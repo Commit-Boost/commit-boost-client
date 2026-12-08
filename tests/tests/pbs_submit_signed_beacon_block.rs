@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use cb_common::{
     pbs::SignedBeaconBlock,
     signer::random_secret,
@@ -7,14 +5,9 @@ use cb_common::{
     utils::TestRandomSeed,
     wire::{CONSENSUS_VERSION_HEADER, EncodingType},
 };
-use cb_pbs::{DefaultBuilderApi, PbsService, PbsState};
 use cb_tests::{
     mock_relay::MockRelayState,
-    mock_validator::MockValidator,
-    utils::{
-        generate_mock_relay, get_free_listener, get_pbs_config, setup_relay, setup_relays,
-        spawn_mock_relay, to_pbs_config, wait_for_ready,
-    },
+    utils::{generate_mock_relay, setup_mux_relays, setup_relay, setup_relays},
 };
 use eyre::Result;
 use lh_types::{MainnetEthSpec, SignedBeaconBlockGloas, Slot};
@@ -33,7 +26,8 @@ fn gloas_block(slot: u64) -> SignedBeaconBlock {
 /// The endpoint is stateless: a block sent to the literal spec route
 /// `POST /eth/v1/builder/beacon_blocks` is broadcast to every configured
 /// builder, and each decodes it, by the forwarded fork header, back to the
-/// same slot.
+/// same slot. Every builder rejecting it is still a 202: the beacon node
+/// gossips the block anyway, so a builder's answer is not a failure.
 #[tokio::test]
 async fn test_submit_signed_beacon_block_broadcasts_to_all_relays() -> Result<()> {
     let chain = Chain::Hoodi;
@@ -45,20 +39,28 @@ async fn test_submit_signed_beacon_block_broadcasts_to_all_relays() -> Result<()
 
     let block = gloas_block(TEST_SLOT);
     let url = format!("{}eth/v1/builder/beacon_blocks", mock_validator.comm_boost.config.entry.url);
-    let res = mock_validator
-        .comm_boost
-        .client
-        .post(url)
-        .header(CONTENT_TYPE, "application/octet-stream")
-        .header(CONSENSUS_VERSION_HEADER, "gloas")
-        .body(block.as_ssz_bytes())
-        .send()
-        .await?;
-
-    assert_eq!(res.status(), StatusCode::ACCEPTED);
-    for state in &states {
-        assert_eq!(state.received_signed_beacon_block(), 1, "every builder receives the block");
-        assert_eq!(state.received_block_slot(), Some(TEST_SLOT));
+    for (sent, builder) in [(1, StatusCode::ACCEPTED), (2, StatusCode::INTERNAL_SERVER_ERROR)] {
+        for state in &states {
+            state.set_response_override(builder);
+        }
+        let res = mock_validator
+            .comm_boost
+            .client
+            .post(&url)
+            .header(CONTENT_TYPE, "application/octet-stream")
+            .header(CONSENSUS_VERSION_HEADER, "gloas")
+            .body(block.as_ssz_bytes())
+            .send()
+            .await?;
+        assert_eq!(res.status(), StatusCode::ACCEPTED, "builders answered {builder}");
+        for state in &states {
+            assert_eq!(state.received_signed_beacon_block(), sent, "every builder is asked");
+        }
+        if sent == 1 {
+            for state in &states {
+                assert_eq!(state.received_block_slot(), Some(TEST_SLOT));
+            }
+        }
     }
     Ok(())
 }
@@ -66,51 +68,12 @@ async fn test_submit_signed_beacon_block_broadcasts_to_all_relays() -> Result<()
 /// A relay listed only in a `[[mux]]` gets the block too
 #[tokio::test]
 async fn test_submit_signed_beacon_block_reaches_mux_relays() -> Result<()> {
-    let chain = Chain::Hoodi;
-    let (default_state, default_port) =
-        spawn_mock_relay(MockRelayState::new(chain, random_secret())).await?;
-    let (mux_state, mux_port) =
-        spawn_mock_relay(MockRelayState::new(chain, random_secret())).await?;
-    let default_relay = generate_mock_relay(default_port, default_state.signer.public_key())?;
-    let mux_relay = generate_mock_relay(mux_port, mux_state.signer.public_key())?;
-
-    let pbs_listener = get_free_listener().await;
-    let pbs_port = pbs_listener.local_addr()?.port();
-    let mut config = to_pbs_config(chain, get_pbs_config(pbs_port), vec![default_relay.clone()]);
-    config.all_relays = vec![default_relay, mux_relay];
-    let state = PbsState::new(config, PathBuf::new());
-    tokio::spawn(PbsService::run_with_listener::<(), DefaultBuilderApi>(state, pbs_listener));
-    let mock_validator = MockValidator::new(pbs_port)?;
-    wait_for_ready(&mock_validator).await?;
-
+    let relays = setup_mux_relays(Chain::Hoodi).await?;
     let block = gloas_block(TEST_SLOT);
-    let res = mock_validator.do_submit_signed_beacon_block(&block, EncodingType::Ssz).await?;
+    let res = relays.validator.do_submit_signed_beacon_block(&block, EncodingType::Ssz).await?;
     assert_eq!(res.status(), StatusCode::ACCEPTED);
-    assert_eq!(default_state.received_signed_beacon_block(), 1);
-    assert_eq!(mux_state.received_signed_beacon_block(), 1);
-    Ok(())
-}
-
-/// Every builder rejecting the block is still a 202: the beacon node gossips
-/// the block anyway, so a builder's answer is not a failure. Each is asked.
-#[tokio::test]
-async fn test_submit_signed_beacon_block_broadcast_all_reject_202() -> Result<()> {
-    let chain = Chain::Hoodi;
-    let (mock_validator, states) = setup_relays(chain, vec![
-        MockRelayState::new(chain, random_secret()),
-        MockRelayState::new(chain, random_secret()),
-    ])
-    .await?;
-    for state in &states {
-        state.set_response_override(StatusCode::INTERNAL_SERVER_ERROR);
-    }
-
-    let block = gloas_block(TEST_SLOT);
-    let res = mock_validator.do_submit_signed_beacon_block(&block, EncodingType::Ssz).await?;
-
-    assert_eq!(res.status(), StatusCode::ACCEPTED);
-    assert_eq!(states[0].received_signed_beacon_block(), 1, "every builder is asked");
-    assert_eq!(states[1].received_signed_beacon_block(), 1, "every builder is asked");
+    assert_eq!(relays.default_state.received_signed_beacon_block(), 1);
+    assert_eq!(relays.mux_state.received_signed_beacon_block(), 1);
     Ok(())
 }
 

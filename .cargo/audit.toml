@@ -1,0 +1,8 @@
+[advisories]
+ignore = [
+    # crypto-bigint 0.5: timing variability in operations meant to be
+    # constant-time, fixed only in 0.7.6. Every alloy-signer release (through
+    # 2.7.0) depends on k256 and elliptic-curve 0.13, which pin crypto-bigint
+    # 0.5. Drop this when alloy moves to k256 0.14.
+    "RUSTSEC-2026-0387",
+]
